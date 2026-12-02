@@ -53,6 +53,8 @@ omarchy plugin remove io.github.sersah.study-tracker
 3. Open the Notion tab (right of **Statistics**), paste the token and link, then click **Setup Database** (creates an inline *Study Tracker* database if you pasted a page link, or adds any missing columns to an existing database).
 4. Drag columns into any order you prefer in Notion — you can freely reorder, rename, or add custom columns without breaking sync.
 
+![Preview](notion_sync_database.png)
+
 ## Usage
 
 ### Bar widget
