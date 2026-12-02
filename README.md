@@ -9,7 +9,7 @@ An Omarchy bar plugin for tracking study sessions, subjects, consistency goals, 
 ### Focus Timer
 - **Pomodoro** with presets: *Standard*, *Deep Work*, *Ultradian*, plus custom intervals
 - **Stopwatch** for open-ended sessions
-- Desktop notifications when a phase ends
+- Distinct end-of-phase chimes for focus blocks vs breaks, optional sticky notifications, and a bar overtime indicator when a phase finishes
 - Sessions of one minute or longer are saved automatically
 
 ### Subjects
@@ -97,6 +97,7 @@ NotionTab.qml     Notion session queue & setup tab
 ColorPicker.qml   Color picker component
 Model.js          Timer, stats & heatmap logic
 Notion.js         Notion API payload, schema & queue logic
+sounds/           Bundled break-end alert chime
 manifest.json     Plugin manifest
 test.js           Tests
 preview.png       Screenshot

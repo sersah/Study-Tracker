@@ -750,6 +750,50 @@ Panel {
                                         }
                                     }
 
+                                    // Phase-ended overtime banner (visible until next phase starts or timer resets)
+                                    Rectangle {
+                                        visible: Boolean(root.isPomodoro && root.w && root.w.showingFinishedAlert)
+                                        width: parent.width
+                                        implicitHeight: Style.space(30)
+                                        radius: Style.space(7)
+                                        color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14)
+                                        border.width: 1
+                                        border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: Style.space(10)
+                                            anchors.rightMargin: Style.space(8)
+                                            spacing: Style.space(6)
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                elide: Text.ElideRight
+                                                text: root.w ? root.w.finishedAlertText : ""
+                                                font.family: Style.font.family
+                                                font.pixelSize: Style.font.bodySmall
+                                                font.bold: true
+                                                color: Commons.Color.accent
+                                            }
+
+                                            Text {
+                                                text: "✕"
+                                                font.family: Style.font.family
+                                                font.pixelSize: Style.font.bodySmall
+                                                color: dismissOvertimeMouse.containsMouse ? root.fg : root.dim
+
+                                                MouseArea {
+                                                    id: dismissOvertimeMouse
+                                                    anchors.fill: parent
+                                                    anchors.margins: -Style.space(4)
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: if (root.w) root.w.clearFinishedAlert()
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // Pomodoro Presets (Standard, Deep Work, Ultradian) & Settings button
                                     RowLayout {
                                         width: parent.width
@@ -900,6 +944,137 @@ Panel {
                                                             var nextMins = Math.min(modelData.max, curMins + modelData.step)
                                                             root.w.setPomodoroDuration(modelData.phase, nextMins * 60)
                                                         }
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: parent.width
+                                                height: 1
+                                                color: root.hairline
+                                            }
+
+                                            // End-of-phase alerts: Sound toggle + Focus/Break sound previews + Sticky notification toggle
+                                            RowLayout {
+                                                width: parent.width
+                                                spacing: Style.space(6)
+
+                                                Rectangle {
+                                                    readonly property bool on: Boolean(root.w && root.w.alarmSoundEnabled)
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: Style.space(26)
+                                                    radius: Style.space(6)
+                                                    color: on
+                                                        ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                                                        : (soundToggleMouse.containsMouse ? root.surfaceHover : root.surface)
+                                                    border.width: 1
+                                                    border.color: on ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55) : root.hairline
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: parent.on ? "🔔 Sound: ON" : "🔕 Sound: OFF"
+                                                        font.family: Style.font.family
+                                                        font.pixelSize: Style.font.caption * 0.94
+                                                        font.bold: parent.on
+                                                        color: parent.on ? Commons.Color.accent : root.dim
+                                                    }
+
+                                                    MouseArea {
+                                                        id: soundToggleMouse
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: if (root.w) root.w.setAlertConfig({ alarmSoundEnabled: !root.w.alarmSoundEnabled })
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    Layout.preferredWidth: Style.space(26)
+                                                    Layout.preferredHeight: Style.space(26)
+                                                    radius: Style.space(6)
+                                                    color: prevWorkMouse.containsMouse ? root.surfaceHover : root.surface
+                                                    border.width: 1
+                                                    border.color: root.hairline
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: "🎯"
+                                                        font.pixelSize: Style.font.caption
+                                                    }
+
+                                                    MouseArea {
+                                                        id: prevWorkMouse
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: if (root.w) root.w.playAlertSound("work", true)
+                                                    }
+
+                                                    PanelToolTip {
+                                                        visible: prevWorkMouse.containsMouse
+                                                        text: "Preview focus-end sound"
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    Layout.preferredWidth: Style.space(26)
+                                                    Layout.preferredHeight: Style.space(26)
+                                                    radius: Style.space(6)
+                                                    color: prevBreakMouse.containsMouse ? root.surfaceHover : root.surface
+                                                    border.width: 1
+                                                    border.color: root.hairline
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: "☕"
+                                                        font.pixelSize: Style.font.caption
+                                                    }
+
+                                                    MouseArea {
+                                                        id: prevBreakMouse
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: if (root.w) root.w.playAlertSound("break", true)
+                                                    }
+
+                                                    PanelToolTip {
+                                                        visible: prevBreakMouse.containsMouse
+                                                        text: "Preview break-end sound"
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    readonly property bool on: Boolean(root.w && root.w.stickyAlertsEnabled)
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: Style.space(26)
+                                                    radius: Style.space(6)
+                                                    color: on
+                                                        ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                                                        : (stickyToggleMouse.containsMouse ? root.surfaceHover : root.surface)
+                                                    border.width: 1
+                                                    border.color: on ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55) : root.hairline
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: parent.on ? "📌 Sticky: ON" : "📌 Sticky: OFF"
+                                                        font.family: Style.font.family
+                                                        font.pixelSize: Style.font.caption * 0.94
+                                                        font.bold: parent.on
+                                                        color: parent.on ? Commons.Color.accent : root.dim
+                                                    }
+
+                                                    MouseArea {
+                                                        id: stickyToggleMouse
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: if (root.w) root.w.setAlertConfig({ stickyAlertsEnabled: !root.w.stickyAlertsEnabled })
+                                                    }
+
+                                                    PanelToolTip {
+                                                        visible: stickyToggleMouse.containsMouse
+                                                        text: "Keep end-of-timer notifications on screen until dismissed"
                                                     }
                                                 }
                                             }
