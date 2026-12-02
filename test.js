@@ -339,10 +339,30 @@ assert.strictEqual(createDbBody.is_inline, true);
 assert.strictEqual(createDbBody.description, undefined);
 assert.deepStrictEqual(Object.keys(createDbBody.properties), ["Tag", "Duration", "Description", "Confidence", "Depth", "Date"]);
 assert.ok(createDbBody.properties.Description && createDbBody.properties.Description.title);
+assert.ok(createDbBody.properties.Duration && createDbBody.properties.Duration.formula && createDbBody.properties.Duration.formula.expression.includes('prop("Date")'));
 assert.strictEqual(createDbBody.properties.Session, undefined);
 assert.strictEqual(createDbBody.properties.Tag.select.options.length, 2);
 assert.strictEqual(createDbBody.properties.Confidence.select.options.length, 3);
 assert.strictEqual(createDbBody.properties.Depth.select.options.length, 3);
+
+// Formula Duration is read-only and omitted on POST /pages (computed by Notion from Date)
+const formulaDb = {
+    title: [{ plain_text: "Formula Log" }],
+    properties: {
+        Tag: { id: "p_tag", type: "select" },
+        Duration: { id: "p_dur", type: "formula" },
+        Description: { id: "title", type: "title" },
+        Confidence: { id: "p_conf", type: "select" },
+        Depth: { id: "p_dep", type: "select" },
+        Date: { id: "p_date", type: "date" }
+    }
+};
+const inspectedFormula = Notion.inspectDatabaseSchema(formulaDb);
+assert.strictEqual(inspectedFormula.hasMissing, false);
+assert.strictEqual(inspectedFormula.mismatches.length, 0);
+const formulaCreate = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, inspectedFormula);
+assert.strictEqual(formulaCreate.properties.Duration, undefined);
+assert.ok(formulaCreate.properties.Date.date.start && formulaCreate.properties.Date.date.end);
 
 const calloutBody = Notion.buildTipCalloutPayload();
 assert.strictEqual(calloutBody.children[0].type, "callout");
