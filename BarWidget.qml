@@ -75,6 +75,14 @@ BarWidget {
     property int sessionDuration: 0        // Seconds of running session
     property bool isRunning: false
 
+    // Phase-end alert preferences & finished-overtime indicator
+    property bool alarmSoundEnabled: true
+    property bool stickyAlertsEnabled: true
+    property string finishedAlertPhase: "" // "" | "work" | "shortBreak" | "longBreak"
+    property double finishedAlertAtMs: 0
+    property int finishedOvertimeSeconds: 0
+    readonly property bool showingFinishedAlert: !root.isRunning && root.finishedAlertPhase.length > 0
+
     // True when timer is in an active study session (stopwatch or pomodoro work phase)
     readonly property bool isStudySession: (root.activeMode !== "pomodoro" || root.pomodoroPhase === "work")
 
@@ -190,6 +198,10 @@ BarWidget {
                         root.goalBlockPreset = parsed.goalBlockPreset
                     if (typeof parsed.goalWeekendsEnabled === "boolean")
                         root.goalWeekendsEnabled = parsed.goalWeekendsEnabled
+                    if (typeof parsed.alarmSoundEnabled === "boolean")
+                        root.alarmSoundEnabled = parsed.alarmSoundEnabled
+                    if (typeof parsed.stickyAlertsEnabled === "boolean")
+                        root.stickyAlertsEnabled = parsed.stickyAlertsEnabled
                     if (!root.isRunning && root.activeMode === "pomodoro") {
                         root.remainingSeconds = root.phaseDuration()
                     }
@@ -281,6 +293,8 @@ BarWidget {
             goalTargetBlocks: root.goalTargetBlocks,
             goalBlockPreset: root.goalBlockPreset,
             goalWeekendsEnabled: root.goalWeekendsEnabled,
+            alarmSoundEnabled: root.alarmSoundEnabled,
+            stickyAlertsEnabled: root.stickyAlertsEnabled,
             notionQueue: root.notionQueue,
             pendingSession: (root.isStudySession && root.sessionDuration >= 60) ? {
                 duration: root.sessionDuration,
@@ -345,6 +359,15 @@ BarWidget {
             root.goalBlockPreset = updates.goalBlockPreset
         if (typeof updates.goalWeekendsEnabled === "boolean")
             root.goalWeekendsEnabled = updates.goalWeekendsEnabled
+        root.saveToDisk()
+    }
+
+    function setAlertConfig(updates) {
+        if (!updates) return
+        if (typeof updates.alarmSoundEnabled === "boolean")
+            root.alarmSoundEnabled = updates.alarmSoundEnabled
+        if (typeof updates.stickyAlertsEnabled === "boolean")
+            root.stickyAlertsEnabled = updates.stickyAlertsEnabled
         root.saveToDisk()
     }
 
@@ -660,6 +683,31 @@ BarWidget {
         }
     }
 
+    Timer {
+        id: overtimeTicker
+        interval: 1000
+        repeat: true
+        running: root.showingFinishedAlert
+        onTriggered: {
+            var sec = root.finishedAlertAtMs > 0
+                ? Math.max(0, Math.floor((Date.now() - root.finishedAlertAtMs) / 1000))
+                : (root.finishedOvertimeSeconds + 1)
+            if (sec >= 7200) {
+                root.clearFinishedAlert()
+            } else {
+                root.finishedOvertimeSeconds = sec
+            }
+        }
+    }
+
+    function clearFinishedAlert() {
+        if (root.finishedAlertPhase.length > 0 || root.finishedOvertimeSeconds > 0 || root.finishedAlertAtMs > 0) {
+            root.finishedAlertPhase = ""
+            root.finishedAlertAtMs = 0
+            root.finishedOvertimeSeconds = 0
+        }
+    }
+
     // -------------------------------------------------------------------------
     // State Transitions & Actions
     // -------------------------------------------------------------------------
@@ -667,26 +715,38 @@ BarWidget {
         root.isRunning = false
         if (root.pomodoroPhase === "work") {
             root.pomodoroCyclesCompleted += 1
-            var loggedToNotion = false
             if (root.sessionDuration > 0) {
-                loggedToNotion = root.saveSessionRecord()
+                root.saveSessionRecord()
             }
-            root.notify(
-                "Pomodoro Finished! 🍅",
-                loggedToNotion
-                    ? "Logged to Notion! Open Study Tracker to add a note & confidence."
-                    : "Great focus session! Time for a break."
-            )
             var target = root.pomodoroCyclesTarget > 0 ? root.pomodoroCyclesTarget : 4
-            if (root.pomodoroLongBreakDuration > 0 && root.pomodoroCyclesCompleted % target === 0) {
+            var nextIsLong = root.pomodoroLongBreakDuration > 0 && root.pomodoroCyclesCompleted % target === 0
+            if (nextIsLong) {
                 root.pomodoroPhase = "longBreak"
                 root.remainingSeconds = root.pomodoroLongBreakDuration
             } else {
                 root.pomodoroPhase = "shortBreak"
                 root.remainingSeconds = root.pomodoroShortBreakDuration
             }
+            root.finishedAlertPhase = "work"
+            root.finishedAlertAtMs = Date.now()
+            root.finishedOvertimeSeconds = 0
+            root.playAlertSound("work")
+            root.notify(
+                "🎯 Focus Done!",
+                nextIsLong ? "Time for a long break." : "Time for a break.",
+                root.stickyAlertsEnabled
+            )
         } else {
-            root.notify("Break Over! ☕", "Ready for the next focus block?")
+            var isLong = root.pomodoroPhase === "longBreak"
+            root.finishedAlertPhase = root.pomodoroPhase
+            root.finishedAlertAtMs = Date.now()
+            root.finishedOvertimeSeconds = 0
+            root.playAlertSound("break")
+            root.notify(
+                isLong ? "🛋️ Long Break Over!" : "☕ Break Over!",
+                isLong ? "Recharged? Ready for a new focus cycle." : "Ready for your next focus block?",
+                root.stickyAlertsEnabled
+            )
             root.pomodoroPhase = "work"
             root.remainingSeconds = root.pomodoroWorkDuration
         }
@@ -728,6 +788,7 @@ BarWidget {
 
     function resetTimer() {
         root.isRunning = false
+        root.clearFinishedAlert()
         root.flushSession()
         if (root.activeMode === "pomodoro") {
             root.remainingSeconds = root.phaseDuration()
@@ -737,11 +798,14 @@ BarWidget {
     }
 
     function toggleRunning() {
-        root.isRunning = !root.isRunning
+        var nextRunning = !root.isRunning
+        if (nextRunning) root.clearFinishedAlert()
+        root.isRunning = nextRunning
     }
 
     function setMode(mode) {
         if (root.activeMode === mode) return
+        root.clearFinishedAlert()
         root.flushSession()
         root.isRunning = false
         root.activeMode = mode
@@ -907,11 +971,32 @@ BarWidget {
         return Model.formatSeconds(total)
     }
 
-    function notify(title, body) {
+    function notify(title, body, urgent) {
         try {
-            Quickshell.execDetached(["notify-send", "--app-name=Study Tracker", "--icon=alarm-symbolic", title, body])
+            var cmd = ["notify-send", "--app-name=Study Tracker", "--icon=alarm-symbolic"]
+            if (urgent) cmd.push("-u", "critical")
+            cmd.push(title, body)
+            Quickshell.execDetached(cmd)
         } catch (e) {
             console.warn("StudyTracker notify error:", e)
+        }
+    }
+
+    // Plays distinct sounds for focus-block end vs break end (short & long breaks share one sound)
+    function playAlertSound(kind, force) {
+        if (!force && !root.alarmSoundEnabled) return
+        var base = "/usr/share/sounds/freedesktop/stereo/"
+        var breakLocal = decodeURIComponent(Qt.resolvedUrl("sounds/break-end.ogg").toString().replace(/^(file|qs):\/\//, ""))
+        var primary = (kind === "break") ? breakLocal : (base + "complete.oga")
+        var fallback = base + "bell.oga"
+        try {
+            Quickshell.execDetached([
+                "sh", "-c",
+                "f=\"$1\"; [ -f \"$f\" ] || f=\"$2\"; [ -f \"$f\" ] || exit 0; if command -v pw-play >/dev/null 2>&1; then exec pw-play \"$f\"; elif command -v paplay >/dev/null 2>&1; then exec paplay \"$f\"; fi",
+                "sh", primary, fallback
+            ])
+        } catch (e) {
+            console.warn("StudyTracker sound error:", e)
         }
     }
 
@@ -926,8 +1011,17 @@ BarWidget {
         }
     }
 
+    readonly property string finishedAlertText: {
+        if (!root.showingFinishedAlert) return ""
+        var elapsed = Model.formatSeconds(root.finishedOvertimeSeconds)
+        var suffix = (root.finishedOvertimeSeconds >= 3600 ? (elapsed + " ago") : (elapsed + "min ago"))
+        if (root.finishedAlertPhase === "work") return "🎯 Focus done · " + suffix
+        if (root.finishedAlertPhase === "longBreak") return "🛋️ Long break over · " + suffix
+        return "☕ Break over · " + suffix
+    }
+
     readonly property real openPanelIndicatorWidth: {
-        if (!root.isRunning && typeof iconGlyph !== "undefined" && iconGlyph)
+        if (!root.isRunning && !root.showingFinishedAlert && typeof iconGlyph !== "undefined" && iconGlyph)
             return Math.max(Style.space(12), Math.round(iconGlyph.tightWidth))
         if (root.bar && root.bar.vertical)
             return Style.bar.iconSlot
@@ -938,15 +1032,36 @@ BarWidget {
         id: button
         anchors.fill: parent
         bar: root.bar
-        labelVisible: root.isRunning
-        fixedWidth: (root.bar && root.bar.vertical) ? -1 : (root.isRunning ? -1 : Style.bar.iconSlot)
+        labelVisible: root.isRunning || root.showingFinishedAlert
+        fixedWidth: (root.bar && root.bar.vertical) ? -1 : ((root.isRunning || root.showingFinishedAlert) ? -1 : Style.bar.iconSlot)
         text: {
+            if (root.showingFinishedAlert) {
+                return root.finishedAlertText
+            }
             if (!root.isRunning) {
                 return "\uf19d"
             }
-            return (root.activeMode === "pomodoro" ? "󰄉 " : "󰔛 ") + root.displayTime + " · 🏷️ " + root.activeTag
+            if (root.activeMode === "pomodoro") {
+                if (root.pomodoroPhase === "shortBreak") return "☕ " + root.displayTime
+                if (root.pomodoroPhase === "longBreak") return "🛋️ " + root.displayTime
+                return "🎯 " + root.displayTime + " · 🏷️ " + root.activeTag
+            }
+            return "󰔛 " + root.displayTime + " · 🏷️ " + root.activeTag
         }
-        tooltipText: "Study Tracker (" + (root.activeMode === "pomodoro" ? (root.pomodoroPhase === "work" ? "Pomodoro" : "Break") : "Stopwatch") + ") — Click: Open panel, Right-click: " + (root.isRunning ? "Pause" : "Start")
+        tooltipText: {
+            if (root.showingFinishedAlert) {
+                var ago = Model.formatDurationHuman(root.finishedOvertimeSeconds)
+                var ended = root.finishedAlertPhase === "work"
+                    ? "Focus block ended"
+                    : (root.finishedAlertPhase === "longBreak" ? "Long break ended" : "Break ended")
+                var nextAct = root.finishedAlertPhase === "work" ? "Start break" : "Start focus"
+                return ended + " " + ago + " ago — Click: Open panel, Right-click: " + nextAct
+            }
+            var phaseName = root.activeMode !== "pomodoro"
+                ? "Stopwatch"
+                : (root.pomodoroPhase === "work" ? "Focus" : (root.pomodoroPhase === "longBreak" ? "Long Break" : "Break"))
+            return "Study Tracker (" + phaseName + ") — Click: Open panel, Right-click: " + (root.isRunning ? "Pause" : "Start")
+        }
         onPressed: function(buttonCode) {
             if (buttonCode === Qt.LeftButton) root.toggle()
             else if (buttonCode === Qt.RightButton) root.toggleRunning()
@@ -954,7 +1069,7 @@ BarWidget {
 
         OpticalGlyph {
             id: iconGlyph
-            visible: !root.isRunning
+            visible: !root.isRunning && !root.showingFinishedAlert
             anchors.fill: parent
             text: "\uf19d"
             fontFamily: button.fontFamily

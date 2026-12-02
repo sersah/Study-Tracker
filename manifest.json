@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.sersah.study-tracker",
   "name": "Study Tracker",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "sersah",
   "license": "MIT",
-  "description": "Pomodoro and stopwatch study timer with subjects, activity heatmap, daily goals, and session-depth stats.",
+  "description": "Pomodoro and stopwatch study timer with subjects, activity heatmap, daily goals, session-depth stats, phase-end alerts, and Notion sync.",
   "kinds": [
     "bar-widget"
   ],
