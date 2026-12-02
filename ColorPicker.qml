@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -96,9 +97,9 @@ Rectangle {
     Behavior on y { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
     implicitHeight: colorPickerCol.implicitHeight + Style.space(16)
     radius: Style.space(8)
-    color: Color.popups.background
+    color: Commons.Color.popups.background
     border.width: 1.5
-    border.color: Color.accent
+    border.color: Commons.Color.accent
     visible: opacity > 0
     opacity: panel.activeColorTarget.length > 0 ? 1 : 0
     Behavior on opacity { NumberAnimation { duration: 140 } }
@@ -111,7 +112,7 @@ Rectangle {
 
     readonly property color currentColor: {
         if (panel.activeColorTarget === "__new__") {
-            return panel.newTagColor.length > 0 ? panel.newTagColor : Color.accent
+            return panel.newTagColor.length > 0 ? panel.newTagColor : Commons.Color.accent
         }
         return panel.colorForTag(panel.activeColorTarget)
     }
@@ -263,7 +264,7 @@ Rectangle {
                         return Boolean(cur && cur.toLowerCase() === modelData.toLowerCase())
                     }
                     border.width: isCurrent ? 2.5 : (swatchMouse.containsMouse ? 2 : 1)
-                    border.color: isCurrent ? "#ffffff" : (swatchMouse.containsMouse ? Color.accent : Qt.rgba(0, 0, 0, 0.35))
+                    border.color: isCurrent ? "#ffffff" : (swatchMouse.containsMouse ? Commons.Color.accent : Qt.rgba(0, 0, 0, 0.35))
                     scale: swatchMouse.containsMouse ? 1.12 : 1.0
                     Behavior on scale { NumberAnimation { duration: 90 } }
 
@@ -411,7 +412,7 @@ Rectangle {
                 radius: Style.space(5)
                 color: randomMouse.containsMouse ? panel.surfaceHover : panel.surface
                 border.width: 1
-                border.color: randomMouse.containsMouse ? Color.accent : panel.hairline
+                border.color: randomMouse.containsMouse ? Commons.Color.accent : panel.hairline
 
                 Text {
                     anchors.centerIn: parent

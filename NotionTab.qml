@@ -1,0 +1,1086 @@
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "Notion.js" as Notion
+
+// Tab 3: Notion session annotation queue & connection setup.
+Flickable {
+    id: notionTab
+    required property var panel
+
+    readonly property var w: panel ? panel.w : null
+    readonly property color fg: panel ? panel.fg : Commons.Color.foreground
+    readonly property color dim: panel ? panel.dim : Qt.darker(Commons.Color.foreground, 1.5)
+    readonly property color faint: panel ? panel.faint : Qt.darker(Commons.Color.foreground, 2.2)
+    readonly property color surface: panel ? panel.surface : Qt.rgba(1, 1, 1, 0.05)
+    readonly property color surfaceHover: panel ? panel.surfaceHover : Qt.rgba(1, 1, 1, 0.09)
+    readonly property color hairline: panel ? panel.hairline : Qt.rgba(1, 1, 1, 0.10)
+
+    property bool setupExpanded: !(w && w.notionConfigured)
+    property bool showToken: false
+    property bool showColumnOverrides: false
+    property int focusedCardFields: 0
+    property int focusedColumnFields: 0
+    property var drafts: ({}) // id -> { description, confidence }
+
+    onVisibleChanged: {
+        if (!visible) {
+            focusedCardFields = 0
+            focusedColumnFields = 0
+        }
+    }
+
+    readonly property bool inputFocused: tokenField.activeFocus
+        || dbField.activeFocus
+        || focusedCardFields > 0
+        || focusedColumnFields > 0
+
+    readonly property var unannotatedItems: {
+        var q = (w && Array.isArray(w.notionQueue)) ? w.notionQueue : []
+        var out = []
+        for (var i = 0; i < q.length; i++) {
+            if (q[i] && !q[i].annotated) out.push(q[i])
+        }
+        return out
+    }
+
+    readonly property var backgroundSyncItems: {
+        var q = (w && Array.isArray(w.notionQueue)) ? w.notionQueue : []
+        var out = []
+        for (var i = 0; i < q.length; i++) {
+            if (q[i] && q[i].annotated && q[i].syncStatus !== "synced") out.push(q[i])
+        }
+        return out
+    }
+
+    function getDraft(id, fallbackDesc, fallbackConf) {
+        var d = notionTab.drafts[id]
+        if (d) return d
+        return { description: fallbackDesc || "", confidence: fallbackConf || "" }
+    }
+
+    function setDraft(id, description, confidence) {
+        var next = Object.assign({}, notionTab.drafts)
+        next[id] = { description: description || "", confidence: confidence || "" }
+        notionTab.drafts = next
+    }
+
+    function clearDraft(id) {
+        if (!notionTab.drafts[id]) return
+        var next = Object.assign({}, notionTab.drafts)
+        delete next[id]
+        notionTab.drafts = next
+    }
+
+    function commitCredentials() {
+        if (!w) return
+        w.saveNotionConfig({
+            token: tokenField.text,
+            databaseInput: dbField.text
+        })
+    }
+
+    function confidenceAccent(name) {
+        if (name === "Needs Review") return "#ef4444"
+        if (name === "Getting There") return "#f59e0b"
+        if (name === "Confident") return "#10b981"
+        return Commons.Color.accent
+    }
+
+    function syncFieldsFromWidget() {
+        if (!w) return
+        if (!tokenField.activeFocus && tokenField.text !== w.notionToken) {
+            tokenField.text = w.notionToken
+        }
+        if (!dbField.activeFocus && dbField.text !== w.notionDatabaseInput) {
+            dbField.text = w.notionDatabaseInput
+        }
+    }
+
+    Connections {
+        target: notionTab.w
+        function onNotionTokenChanged() { notionTab.syncFieldsFromWidget() }
+        function onNotionDatabaseInputChanged() { notionTab.syncFieldsFromWidget() }
+        function onNotionConfigReadyChanged() {
+            if (notionTab.w && notionTab.w.notionConfigReady) {
+                notionTab.syncFieldsFromWidget()
+                notionTab.setupExpanded = !notionTab.w.notionConfigured
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        syncFieldsFromWidget()
+        if (w && w.notionConfigReady) {
+            setupExpanded = !w.notionConfigured
+        }
+    }
+
+    clip: true
+    contentWidth: width
+    contentHeight: mainCol.implicitHeight + Style.space(6)
+    boundsBehavior: Flickable.StopAtBounds
+    interactive: contentHeight > height
+
+    Column {
+        id: mainCol
+        width: notionTab.width
+        spacing: Style.space(12)
+
+        // =====================================================================
+        // 1. UNANNOTATED SESSIONS QUEUE
+        // =====================================================================
+        Rectangle {
+            width: parent.width
+            implicitHeight: queueCol.implicitHeight + Style.space(22)
+            radius: Style.space(12)
+            color: notionTab.surface
+            border.width: 1
+            border.color: notionTab.hairline
+
+            Column {
+                id: queueCol
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.margins: Style.space(11)
+                spacing: Style.space(10)
+
+                // Header row
+                RowLayout {
+                    width: parent.width
+                    spacing: Style.space(6)
+
+                    Text {
+                        text: "SESSION LOGS"
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        font.letterSpacing: 0.6
+                        color: notionTab.dim
+                    }
+
+                    Rectangle {
+                        visible: notionTab.unannotatedItems.length > 0
+                        implicitWidth: countBadgeTxt.implicitWidth + Style.space(10)
+                        implicitHeight: Style.space(18)
+                        radius: Style.space(9)
+                        color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+
+                        Text {
+                            id: countBadgeTxt
+                            anchors.centerIn: parent
+                            text: "" + notionTab.unannotatedItems.length
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.9
+                            font.bold: true
+                            color: Commons.Color.accent
+                        }
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    // Sync / Retry status pill
+                    Rectangle {
+                        visible: Boolean(notionTab.w && notionTab.w.notionConfigured && notionTab.w.notionEnabled)
+                        readonly property bool isSyncing: Boolean(notionTab.w && notionTab.w.notionSyncInFlight)
+                        readonly property int errCount: notionTab.w ? notionTab.w.notionErrorCount : 0
+                        readonly property int pendCount: notionTab.w ? notionTab.w.notionPendingSyncCount : 0
+                        readonly property bool clickable: !isSyncing && (errCount > 0 || pendCount > 0)
+
+                        implicitWidth: syncPillText.implicitWidth + Style.space(12)
+                        implicitHeight: Style.space(22)
+                        radius: Style.space(6)
+                        color: errCount > 0
+                            ? Qt.rgba(0.94, 0.27, 0.27, syncPillMouse.containsMouse ? 0.26 : 0.16)
+                            : (pendCount > 0 || isSyncing
+                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, syncPillMouse.containsMouse ? 0.24 : 0.14)
+                                : Qt.rgba(0.06, 0.73, 0.51, 0.12))
+                        border.width: 1
+                        border.color: errCount > 0
+                            ? Qt.rgba(0.94, 0.27, 0.27, 0.45)
+                            : (pendCount > 0 || isSyncing
+                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.4)
+                                : Qt.rgba(0.06, 0.73, 0.51, 0.35))
+
+                        Text {
+                            id: syncPillText
+                            anchors.centerIn: parent
+                            text: parent.isSyncing
+                                ? "↻ Syncing…"
+                                : (parent.errCount > 0
+                                    ? ("! " + parent.errCount + " failed · Retry")
+                                    : (parent.pendCount > 0 ? ("↻ " + parent.pendCount + " pending") : "✓ Synced"))
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.92
+                            font.bold: true
+                            color: parent.errCount > 0
+                                ? "#ef4444"
+                                : ((parent.pendCount > 0 || parent.isSyncing) ? Commons.Color.accent : "#10b981")
+                        }
+
+                        MouseArea {
+                            id: syncPillMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: parent.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: if (parent.clickable && notionTab.w) notionTab.w.syncNotionQueue()
+                        }
+                    }
+                }
+
+                // Empty state
+                Text {
+                    visible: notionTab.unannotatedItems.length === 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: !(notionTab.w && notionTab.w.notionConfigured)
+                        ? "Connect your Notion database below to auto-log study sessions and add notes & confidence here."
+                        : (!(notionTab.w && notionTab.w.notionEnabled)
+                            ? "Auto-log is paused. Turn it on in Notion Setup below to log sessions automatically."
+                            : ("All caught up. Completed Pomodoros and sessions ≥ " + (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m will appear here."))
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    color: notionTab.dim
+                }
+
+                // Session annotation cards
+                Repeater {
+                    model: notionTab.unannotatedItems
+
+                    Rectangle {
+                        id: card
+                        width: queueCol.width
+                        implicitHeight: cardCol.implicitHeight + Style.space(18)
+                        radius: Style.space(9)
+                        color: Qt.rgba(notionTab.fg.r, notionTab.fg.g, notionTab.fg.b, 0.04)
+                        border.width: 1
+                        border.color: modelData.syncStatus === "error"
+                            ? Qt.rgba(0.94, 0.27, 0.27, 0.4)
+                            : notionTab.hairline
+
+                        readonly property string itemId: modelData.id
+                        readonly property var currentDraft: notionTab.getDraft(itemId, modelData.description, modelData.confidence)
+                        property string selectedConfidence: currentDraft.confidence
+
+                        Component.onCompleted: {
+                            cardDescField.text = currentDraft.description
+                            selectedConfidence = currentDraft.confidence
+                        }
+
+                        function submitCard() {
+                            if (!notionTab.w) return
+                            var desc = cardDescField.text.trim()
+                            var conf = card.selectedConfidence
+                            cardDescField.focus = false
+                            notionTab.clearDraft(card.itemId)
+                            if (desc.length === 0 && conf.length === 0) {
+                                notionTab.w.dismissNotionSession(card.itemId)
+                                return
+                            }
+                            notionTab.w.annotateNotionSession(card.itemId, desc, conf)
+                        }
+
+                        Column {
+                            id: cardCol
+                            anchors.top: parent.top
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.margins: Style.space(9)
+                            spacing: Style.space(8)
+
+                            // Top metadata line
+                            RowLayout {
+                                width: parent.width
+                                spacing: Style.space(6)
+
+                                Rectangle {
+                                    Layout.preferredWidth: Style.space(8)
+                                    Layout.preferredHeight: Style.space(8)
+                                    radius: Style.space(4)
+                                    color: notionTab.panel ? notionTab.panel.colorForTag(modelData.tag) : Commons.Color.accent
+                                }
+
+                                Text {
+                                    text: Notion.formatSessionTitle(modelData.tag, modelData.durationSeconds)
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.body
+                                    font.bold: true
+                                    color: notionTab.fg
+                                    elide: Text.ElideRight
+                                    Layout.maximumWidth: Style.space(180)
+                                }
+
+                                Text {
+                                    text: Notion.formatTimeShort(modelData.startIso) + "–" + Notion.formatTimeShort(modelData.endIso)
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.caption * 0.92
+                                    color: notionTab.dim
+                                }
+
+                                Rectangle {
+                                    implicitWidth: depthTxt.implicitWidth + Style.space(8)
+                                    implicitHeight: Style.space(17)
+                                    radius: Style.space(4)
+                                    color: notionTab.surface
+                                    border.width: 1
+                                    border.color: notionTab.hairline
+
+                                    Text {
+                                        id: depthTxt
+                                        anchors.centerIn: parent
+                                        text: Notion.sessionDepthLabel(modelData.durationSeconds)
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.caption * 0.85
+                                        color: notionTab.dim
+                                    }
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                // Sync state indicator
+                                Item {
+                                    Layout.preferredWidth: Style.space(16)
+                                    Layout.preferredHeight: Style.space(16)
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: modelData.syncStatus === "synced"
+                                            ? "✓"
+                                            : (modelData.syncStatus === "error" ? "!" : "↻")
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.bodySmall
+                                        font.bold: true
+                                        color: modelData.syncStatus === "synced"
+                                            ? "#10b981"
+                                            : (modelData.syncStatus === "error" ? "#ef4444" : Commons.Color.accent)
+                                    }
+
+                                    MouseArea {
+                                        id: statusIconMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                    }
+
+                                    PanelToolTip {
+                                        visible: statusIconMouse.containsMouse
+                                        text: modelData.syncStatus === "synced"
+                                            ? "Logged to Notion"
+                                            : (modelData.syncStatus === "error"
+                                                ? ("Sync error: " + (modelData.lastError || "will retry"))
+                                                : "Queued for Notion sync")
+                                    }
+                                }
+
+                                // Dismiss button
+                                Rectangle {
+                                    Layout.preferredWidth: Style.space(20)
+                                    Layout.preferredHeight: Style.space(20)
+                                    radius: Style.space(5)
+                                    color: dismissMouse.containsMouse ? notionTab.surfaceHover : "transparent"
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "×"
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.body
+                                        font.bold: true
+                                        color: dismissMouse.containsMouse ? notionTab.fg : notionTab.dim
+                                    }
+
+                                    MouseArea {
+                                        id: dismissMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            notionTab.clearDraft(card.itemId)
+                                            if (notionTab.w) notionTab.w.dismissNotionSession(card.itemId)
+                                        }
+                                    }
+
+                                    PanelToolTip {
+                                        visible: dismissMouse.containsMouse
+                                        text: "Dismiss (fill in Notion later)"
+                                    }
+                                }
+                            }
+
+                            // Description input
+                            TextField {
+                                id: cardDescField
+                                width: parent.width
+                                implicitHeight: Style.space(30)
+                                foreground: notionTab.fg
+                                placeholderText: "What did you study?"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.bodySmall
+                                maximumLength: 500
+                                onTextEdited: notionTab.setDraft(card.itemId, text, card.selectedConfidence)
+                                onAccepted: card.submitCard()
+                                Keys.onEscapePressed: function(event) {
+                                    event.accepted = true
+                                    focus = false
+                                }
+                                onActiveFocusChanged: {
+                                    notionTab.focusedCardFields += activeFocus ? 1 : -1
+                                    if (notionTab.focusedCardFields < 0) notionTab.focusedCardFields = 0
+                                }
+                                Component.onDestruction: {
+                                    if (activeFocus) {
+                                        notionTab.focusedCardFields = Math.max(0, notionTab.focusedCardFields - 1)
+                                    }
+                                }
+                            }
+
+                            // Confidence selector + Save
+                            RowLayout {
+                                width: parent.width
+                                spacing: Style.space(5)
+
+                                Repeater {
+                                    model: Notion.CONFIDENCE_OPTIONS
+
+                                    Rectangle {
+                                        readonly property bool picked: card.selectedConfidence === modelData.name
+                                        readonly property color pillCol: notionTab.confidenceAccent(modelData.name)
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: Style.space(26)
+                                        radius: Style.space(6)
+                                        color: picked
+                                            ? Qt.rgba(pillCol.r, pillCol.g, pillCol.b, 0.22)
+                                            : (confMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface)
+                                        border.width: 1
+                                        border.color: picked
+                                            ? Qt.rgba(pillCol.r, pillCol.g, pillCol.b, 0.7)
+                                            : notionTab.hairline
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            width: parent.width - Style.space(6)
+                                            horizontalAlignment: Text.AlignHCenter
+                                            elide: Text.ElideRight
+                                            text: modelData.name
+                                            font.family: Style.font.family
+                                            font.pixelSize: Style.font.caption * 0.9
+                                            font.bold: parent.picked
+                                            color: parent.picked ? parent.pillCol : notionTab.dim
+                                        }
+
+                                        MouseArea {
+                                            id: confMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                card.selectedConfidence = (card.selectedConfidence === modelData.name) ? "" : modelData.name
+                                                notionTab.setDraft(card.itemId, cardDescField.text, card.selectedConfidence)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    readonly property bool hasContent: cardDescField.text.trim().length > 0 || card.selectedConfidence.length > 0
+                                    Layout.preferredWidth: Style.space(54)
+                                    Layout.preferredHeight: Style.space(26)
+                                    radius: Style.space(6)
+                                    color: hasContent
+                                        ? (saveMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.08) : Commons.Color.accent)
+                                        : (saveMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface)
+                                    border.width: hasContent ? 0 : 1
+                                    border.color: notionTab.hairline
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "Save"
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.caption * 0.95
+                                        font.bold: true
+                                        color: parent.hasContent ? Commons.Color.popups.background : notionTab.dim
+                                    }
+
+                                    MouseArea {
+                                        id: saveMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: card.submitCard()
+                                    }
+                                }
+                            }
+
+                            // Inline error line if sync failed
+                            Text {
+                                visible: modelData.syncStatus === "error" && Boolean(modelData.lastError)
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                text: modelData.lastError || ""
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.88
+                                color: "#ef4444"
+                            }
+                        }
+                    }
+                }
+
+                // Background retry banner (for already-annotated/dismissed items waiting to sync)
+                Rectangle {
+                    visible: notionTab.backgroundSyncItems.length > 0
+                    width: parent.width
+                    implicitHeight: bgSyncRow.implicitHeight + Style.space(12)
+                    radius: Style.space(8)
+                    color: Qt.rgba(0.96, 0.62, 0.04, 0.10)
+                    border.width: 1
+                    border.color: Qt.rgba(0.96, 0.62, 0.04, 0.35)
+
+                    RowLayout {
+                        id: bgSyncRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.margins: Style.space(8)
+                        spacing: Style.space(6)
+
+                        Text {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            text: notionTab.backgroundSyncItems.length + " saved session"
+                                + (notionTab.backgroundSyncItems.length === 1 ? "" : "s")
+                                + " waiting to sync"
+                                + (notionTab.backgroundSyncItems[0] && notionTab.backgroundSyncItems[0].lastError
+                                    ? (" (" + notionTab.backgroundSyncItems[0].lastError + ")")
+                                    : "")
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.92
+                            color: notionTab.fg
+                        }
+
+                        Rectangle {
+                            implicitWidth: Style.space(48)
+                            implicitHeight: Style.space(22)
+                            radius: Style.space(5)
+                            color: retryBgMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface
+                            border.width: 1
+                            border.color: notionTab.hairline
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Retry"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.9
+                                font.bold: true
+                                color: Commons.Color.accent
+                            }
+
+                            MouseArea {
+                                id: retryBgMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (notionTab.w) notionTab.w.syncNotionQueue()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // 2. NOTION CONNECTION & SETTINGS CARD
+        // =====================================================================
+        Rectangle {
+            width: parent.width
+            implicitHeight: setupCol.implicitHeight + Style.space(22)
+            radius: Style.space(12)
+            color: notionTab.surface
+            border.width: 1
+            border.color: notionTab.hairline
+
+            Column {
+                id: setupCol
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.margins: Style.space(11)
+                spacing: Style.space(10)
+
+                // Collapsible header
+                RowLayout {
+                    width: parent.width
+                    spacing: Style.space(8)
+
+                    Text {
+                        text: "NOTION SETUP"
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        font.letterSpacing: 0.6
+                        color: notionTab.dim
+                    }
+
+                    Text {
+                        visible: Boolean(notionTab.w && notionTab.w.notionConfigured)
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: (notionTab.w && notionTab.w.notionSchema && notionTab.w.notionSchema.dbTitle)
+                            ? ("· " + notionTab.w.notionSchema.dbTitle)
+                            : "· Configured"
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption * 0.95
+                        color: "#10b981"
+                    }
+
+                    Item {
+                        visible: !(notionTab.w && notionTab.w.notionConfigured)
+                        Layout.fillWidth: true
+                    }
+
+                    // Expand/collapse button
+                    Rectangle {
+                        Layout.preferredWidth: Style.space(26)
+                        Layout.preferredHeight: Style.space(24)
+                        radius: Style.space(6)
+                        color: notionTab.setupExpanded
+                            ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.16)
+                            : (toggleSetupMouse.containsMouse ? notionTab.surfaceHover : "transparent")
+                        border.width: 1
+                        border.color: notionTab.setupExpanded ? Commons.Color.accent : notionTab.hairline
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: notionTab.setupExpanded ? "▴" : "⚙"
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.bodySmall
+                            color: notionTab.setupExpanded ? Commons.Color.accent : notionTab.dim
+                        }
+
+                        MouseArea {
+                            id: toggleSetupMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: notionTab.setupExpanded = !notionTab.setupExpanded
+                        }
+                    }
+                }
+
+                // Expanded settings body
+                Column {
+                    visible: notionTab.setupExpanded
+                    width: parent.width
+                    spacing: Style.space(9)
+
+                    // Auto-log toggle + Min duration stepper
+                    RowLayout {
+                        width: parent.width
+                        spacing: Style.space(8)
+
+                        // Auto-log toggle pill
+                        Rectangle {
+                            readonly property bool on: Boolean(notionTab.w && notionTab.w.notionEnabled)
+                            implicitWidth: autoLogTxt.implicitWidth + Style.space(18)
+                            implicitHeight: Style.space(26)
+                            radius: Style.space(6)
+                            color: on
+                                ? Qt.rgba(0.06, 0.73, 0.51, 0.18)
+                                : (autoLogMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface)
+                            border.width: 1
+                            border.color: on ? Qt.rgba(0.06, 0.73, 0.51, 0.55) : notionTab.hairline
+
+                            Text {
+                                id: autoLogTxt
+                                anchors.centerIn: parent
+                                text: parent.on ? "Auto-log: ON" : "Auto-log: OFF"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.95
+                                font.bold: true
+                                color: parent.on ? "#10b981" : notionTab.dim
+                            }
+
+                            MouseArea {
+                                id: autoLogMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (!notionTab.w) return
+                                    notionTab.commitCredentials()
+                                    notionTab.w.saveNotionConfig({ enabled: !notionTab.w.notionEnabled })
+                                    if (notionTab.w.notionEnabled) notionTab.w.syncNotionQueue()
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            text: "Min:"
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.95
+                            color: notionTab.dim
+                        }
+
+                        // Compact min-minutes stepper
+                        Row {
+                            spacing: Style.space(3)
+
+                            Rectangle {
+                                width: Style.space(24)
+                                height: Style.space(24)
+                                radius: Style.space(5)
+                                color: minMinusMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface
+                                border.width: 1
+                                border.color: notionTab.hairline
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "−"
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.bodySmall
+                                    font.bold: true
+                                    color: notionTab.fg
+                                }
+                                MouseArea {
+                                    id: minMinusMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (!notionTab.w) return
+                                        var cur = notionTab.w.notionMinMinutes
+                                        var next = cur > 10 ? cur - 5 : Math.max(1, cur - 1)
+                                        notionTab.w.saveNotionConfig({ minMinutes: next })
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: Style.space(44)
+                                height: Style.space(24)
+                                radius: Style.space(5)
+                                color: notionTab.surface
+                                border.width: 1
+                                border.color: notionTab.hairline
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m"
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.caption * 0.95
+                                    font.bold: true
+                                    color: Commons.Color.accent
+                                }
+                            }
+
+                            Rectangle {
+                                width: Style.space(24)
+                                height: Style.space(24)
+                                radius: Style.space(5)
+                                color: minPlusMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface
+                                border.width: 1
+                                border.color: notionTab.hairline
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "+"
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.bodySmall
+                                    font.bold: true
+                                    color: notionTab.fg
+                                }
+                                MouseArea {
+                                    id: minPlusMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (!notionTab.w) return
+                                        var cur = notionTab.w.notionMinMinutes
+                                        var next = cur < 10 ? cur + 1 : Math.min(180, cur + 5)
+                                        notionTab.w.saveNotionConfig({ minMinutes: next })
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Integration Token input
+                    Column {
+                        width: parent.width
+                        spacing: Style.space(4)
+
+                        Text {
+                            text: "Integration Token"
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.92
+                            color: notionTab.dim
+                        }
+
+                        RowLayout {
+                            width: parent.width
+                            spacing: Style.space(5)
+
+                            TextField {
+                                id: tokenField
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Style.space(30)
+                                foreground: notionTab.fg
+                                password: !notionTab.showToken
+                                placeholderText: "ntn_... or secret_..."
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.bodySmall
+                                onEditingFinished: notionTab.commitCredentials()
+                                onAccepted: notionTab.commitCredentials()
+                                Keys.onEscapePressed: function(event) {
+                                    event.accepted = true
+                                    focus = false
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: Style.space(30)
+                                Layout.preferredHeight: Style.space(30)
+                                radius: Style.space(6)
+                                color: eyeMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface
+                                border.width: 1
+                                border.color: notionTab.hairline
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: notionTab.showToken ? "󰈉" : "󰈈"
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.body
+                                    color: notionTab.dim
+                                }
+
+                                MouseArea {
+                                    id: eyeMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: notionTab.showToken = !notionTab.showToken
+                                }
+
+                                PanelToolTip {
+                                    visible: eyeMouse.containsMouse
+                                    text: notionTab.showToken ? "Hide token" : "Show token"
+                                }
+                            }
+                        }
+                    }
+
+                    // Database URL or ID input
+                    Column {
+                        width: parent.width
+                        spacing: Style.space(4)
+
+                        RowLayout {
+                            width: parent.width
+                            Text {
+                                text: "Page or Database Link / ID"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.92
+                                color: notionTab.dim
+                            }
+                            Item { Layout.fillWidth: true }
+                            Text {
+                                visible: dbField.text.trim().length > 0
+                                readonly property bool validId: Notion.extractDatabaseId(dbField.text).length > 0
+                                text: validId ? "✓ Valid ID" : "Invalid link/ID"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.86
+                                color: validId ? "#10b981" : "#ef4444"
+                            }
+                        }
+
+                        TextField {
+                            id: dbField
+                            width: parent.width
+                            implicitHeight: Style.space(30)
+                            foreground: notionTab.fg
+                            placeholderText: "Paste Notion page or database link"
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.bodySmall
+                            onEditingFinished: notionTab.commitCredentials()
+                            onAccepted: notionTab.commitCredentials()
+                            Keys.onEscapePressed: function(event) {
+                                event.accepted = true
+                                focus = false
+                            }
+                        }
+                    }
+
+                    // Action buttons: Test Connection + 1-Click Setup Database
+                    RowLayout {
+                        width: parent.width
+                        spacing: Style.space(8)
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Style.space(30)
+                            radius: Style.space(7)
+                            readonly property bool disabled: Boolean(notionTab.w && notionTab.w.notionBusy)
+                            color: testBtnMouse.containsMouse && !disabled ? notionTab.surfaceHover : notionTab.surface
+                            border.width: 1
+                            border.color: notionTab.hairline
+                            opacity: disabled ? 0.55 : 1
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Test Connection"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.bodySmall
+                                font.bold: true
+                                color: notionTab.fg
+                            }
+
+                            MouseArea {
+                                id: testBtnMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: parent.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                onClicked: {
+                                    if (parent.disabled || !notionTab.w) return
+                                    notionTab.commitCredentials()
+                                    notionTab.w.testNotionConnection()
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Style.space(30)
+                            radius: Style.space(7)
+                            readonly property bool disabled: Boolean(notionTab.w && notionTab.w.notionBusy)
+                            color: setupBtnMouse.containsMouse && !disabled
+                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.28)
+                                : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                            border.width: 1
+                            border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55)
+                            opacity: disabled ? 0.55 : 1
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Setup Database"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.bodySmall
+                                font.bold: true
+                                color: Commons.Color.accent
+                            }
+
+                            MouseArea {
+                                id: setupBtnMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: parent.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                onClicked: {
+                                    if (parent.disabled || !notionTab.w) return
+                                    notionTab.commitCredentials()
+                                    if (!notionTab.w.notionEnabled) {
+                                        notionTab.w.saveNotionConfig({ enabled: true })
+                                    }
+                                    notionTab.w.setupNotionColumns()
+                                }
+                            }
+
+                            PanelToolTip {
+                                visible: setupBtnMouse.containsMouse
+                                text: "Creates a Study Tracker database if given a page link, or adds missing columns to an existing database"
+                            }
+                        }
+                    }
+
+                    // Live status message
+                    Text {
+                        visible: Boolean(notionTab.w && notionTab.w.notionStatusMessage)
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: notionTab.w ? notionTab.w.notionStatusMessage : ""
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption * 0.94
+                        color: (notionTab.w && notionTab.w.notionStatusIsError) ? "#ef4444" : "#10b981"
+                    }
+
+                    // Optional column name overrides (hidden by default)
+                    Text {
+                        text: notionTab.showColumnOverrides ? "▾ Hide column name overrides" : "▸ Customize column names"
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption * 0.9
+                        color: colOvLinkMouse.containsMouse ? Commons.Color.accent : notionTab.dim
+
+                        MouseArea {
+                            id: colOvLinkMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: notionTab.showColumnOverrides = !notionTab.showColumnOverrides
+                        }
+                    }
+
+                    Grid {
+                        id: colOverridesGrid
+                        visible: notionTab.showColumnOverrides
+                        width: parent.width
+                        columns: 2
+                        columnSpacing: Style.space(8)
+                        rowSpacing: Style.space(6)
+
+                        Repeater {
+                            model: [
+                                { key: "tag", label: "Tag" },
+                                { key: "duration", label: "Duration" },
+                                { key: "description", label: "Description" },
+                                { key: "confidence", label: "Confidence" },
+                                { key: "depth", label: "Depth" },
+                                { key: "date", label: "Date" }
+                            ]
+
+                            Column {
+                                width: Math.floor((colOverridesGrid.width - colOverridesGrid.columnSpacing) / 2)
+                                spacing: Style.space(2)
+
+                                Text {
+                                    text: modelData.label
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.caption * 0.85
+                                    color: notionTab.dim
+                                }
+
+                                TextField {
+                                    width: parent.width
+                                    implicitHeight: Style.space(26)
+                                    foreground: notionTab.fg
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.caption * 0.95
+                                    text: (notionTab.w && notionTab.w.notionColumnNames && notionTab.w.notionColumnNames[modelData.key])
+                                        ? notionTab.w.notionColumnNames[modelData.key]
+                                        : modelData.label
+                                    Keys.onEscapePressed: function(event) {
+                                        event.accepted = true
+                                        focus = false
+                                    }
+                                    onActiveFocusChanged: {
+                                        notionTab.focusedColumnFields += activeFocus ? 1 : -1
+                                        if (notionTab.focusedColumnFields < 0) notionTab.focusedColumnFields = 0
+                                    }
+                                    Component.onDestruction: {
+                                        if (activeFocus) {
+                                            notionTab.focusedColumnFields = Math.max(0, notionTab.focusedColumnFields - 1)
+                                        }
+                                    }
+                                    onEditingFinished: {
+                                        if (!notionTab.w) return
+                                        var updated = Object.assign({}, notionTab.w.notionColumnNames)
+                                        updated[modelData.key] = text.trim() || modelData.label
+                                        notionTab.w.saveNotionConfig({ columnNames: updated })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

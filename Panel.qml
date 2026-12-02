@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -109,7 +110,7 @@ Panel {
         }
 
     function colorForTag(name) {
-        if (!name) return Color.accent
+        if (!name) return Commons.Color.accent
         var colors = w ? w.tagColors : null
         return Model.tagColor(name, colors)
     }
@@ -139,6 +140,7 @@ Panel {
     onOpenedChanged: {
         if (root.opened) {
             Qt.callLater(root.scrollToCurrent)
+            if (root.w) root.w.syncNotionQueue()
         }
     }
 
@@ -233,7 +235,7 @@ Panel {
         id: seg
         property var options: []        // [{ value, label, icon? }]
         property string value: ""
-        property color fg: Color.foreground
+        property color fg: Commons.Color.foreground
         property real fontSize: Style.font.bodySmall
         signal picked(string value)
 
@@ -254,10 +256,10 @@ Panel {
                     height: parent.height
                     radius: Style.space(6)
                     color: sel
-                        ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.20)
+                        ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
                         : (segMouse.containsMouse ? Qt.rgba(seg.fg.r, seg.fg.g, seg.fg.b, 0.06) : "transparent")
                     border.width: sel ? 1 : 0
-                    border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.55)
+                    border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55)
 
                     Behavior on color { ColorAnimation { duration: 120 } }
 
@@ -270,7 +272,7 @@ Panel {
                         font.family: Style.font.family
                         font.pixelSize: seg.fontSize
                         font.bold: parent.sel
-                        color: parent.sel ? Color.accent : Qt.darker(seg.fg, 1.35)
+                        color: parent.sel ? Commons.Color.accent : Qt.darker(seg.fg, 1.35)
                     }
 
                     MouseArea {
@@ -292,7 +294,7 @@ Panel {
 
     // Abschnittsüberschrift
     component SectionLabel: Text {
-        property color fg: Color.foreground
+        property color fg: Commons.Color.foreground
         textFormat: Text.PlainText
         elide: Text.ElideRight
         font.family: Style.font.family
@@ -352,7 +354,7 @@ Panel {
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 font.bold: true
-                color: Color.accent
+                color: Commons.Color.accent
             }
         }
 
@@ -399,17 +401,21 @@ Panel {
         PanelKeyCatcher {
             id: keyCatcher
             anchors.fill: parent
-            blocked: root.tagMenuOpen || (typeof tagInput !== "undefined" && tagInput && tagInput.activeFocus) || (typeof colorPaletteCard !== "undefined" && colorPaletteCard && colorPaletteCard.hexFocused)
+            blocked: root.tagMenuOpen
+                || (typeof tagInput !== "undefined" && tagInput && tagInput.activeFocus)
+                || (typeof colorPaletteCard !== "undefined" && colorPaletteCard && colorPaletteCard.hexFocused)
+                || (typeof notionTab !== "undefined" && notionTab && notionTab.inputFocused)
 
             onCloseRequested: root.close()
             onTabRequested: function(direction) { root.switchPanel(direction) }
             onActivateRequested: if (root.w) root.w.toggleRunning()
             onMoveRequested: function(dx, dy) {
-                if (dx !== 0) root.setTab((root.currentTab + dx + 2) % 2)
+                if (dx !== 0) root.setTab((root.currentTab + dx + 3) % 3)
             }
             onTextKey: function(t) {
                 if (t === "1") root.setTab(0)
                 else if (t === "2") root.setTab(1)
+                else if (t === "3") root.setTab(2)
                 else if ((t === "r" || t === "s") && root.w) root.w.resetTimer()
                 else if (t === "m" && root.w) root.w.setMode(root.isPomodoro ? "tracker" : "pomodoro")
                 else if (t === "t") root.openTagMenu()
@@ -420,19 +426,128 @@ Panel {
                 spacing: Style.space(12)
 
                 // -------------------------------------------------------------
-                // Tab-Leiste
+                // Tab-Leiste (Focus | Statistics | [Notion Icon])
                 // -------------------------------------------------------------
-                Segmented {
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Style.space(34)
-                    fg: root.fg
-                    fontSize: Style.font.body
-                    value: "" + root.currentTab
-                    options: [
-                        { value: "0", label: "Focus", icon: "󰔛" },
-                        { value: "1", label: "Statistics", icon: "󰄨" }
-                    ]
-                    onPicked: function(v) { root.setTab(parseInt(v)) }
+                    spacing: Style.space(6)
+
+                    Segmented {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Style.space(34)
+                        fg: root.fg
+                        fontSize: Style.font.body
+                        value: "" + root.currentTab
+                        options: [
+                            { value: "0", label: "Focus", icon: "󰔛" },
+                            { value: "1", label: "Statistics", icon: "󰄨" }
+                        ]
+                        onPicked: function(v) { root.setTab(parseInt(v)) }
+                    }
+
+                    // Compact icon-only Notion tab
+                    Rectangle {
+                        id: notionTabBtn
+                        readonly property bool sel: root.currentTab === 2
+                        readonly property int unannotated: root.w ? root.w.notionUnannotatedCount : 0
+                        readonly property int syncErrors: root.w ? root.w.notionErrorCount : 0
+                        readonly property color iconColor: sel ? Commons.Color.accent : Qt.darker(root.fg, 1.35)
+
+                        Layout.preferredWidth: Style.space(34)
+                        Layout.preferredHeight: Style.space(34)
+                        radius: Style.space(8)
+                        color: sel
+                            ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
+                            : (notionTabMouse.containsMouse
+                                ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
+                                : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06))
+                        border.width: sel ? 1 : 0
+                        border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55)
+
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Canvas {
+                            id: notionIconCanvas
+                            anchors.centerIn: parent
+                            width: Style.space(17)
+                            height: Style.space(17)
+                            readonly property color strokeCol: notionTabBtn.iconColor
+                            onStrokeColChanged: requestPaint()
+                            onWidthChanged: requestPaint()
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                var s = width / 20.0
+                                ctx.save()
+                                ctx.scale(s, s)
+                                ctx.strokeStyle = strokeCol.toString()
+                                ctx.lineCap = "round"
+                                ctx.lineJoin = "round"
+
+                                // 3D Notion page/cube outline
+                                ctx.lineWidth = 1.45
+                                ctx.beginPath()
+                                ctx.moveTo(3.2, 4.4)
+                                ctx.lineTo(13.8, 3.0)
+                                ctx.lineTo(16.8, 5.2)
+                                ctx.lineTo(16.8, 16.2)
+                                ctx.lineTo(5.6, 17.4)
+                                ctx.lineTo(3.2, 14.6)
+                                ctx.closePath()
+                                ctx.stroke()
+
+                                // Inner front spine & top crease
+                                ctx.lineWidth = 1.15
+                                ctx.beginPath()
+                                ctx.moveTo(3.2, 4.4)
+                                ctx.lineTo(5.6, 6.2)
+                                ctx.lineTo(16.8, 5.2)
+                                ctx.moveTo(5.6, 6.2)
+                                ctx.lineTo(5.6, 17.4)
+                                ctx.stroke()
+
+                                // Bold "N" inside front face
+                                ctx.lineWidth = 1.75
+                                ctx.beginPath()
+                                ctx.moveTo(8.5, 14.3)
+                                ctx.lineTo(8.5, 8.5)
+                                ctx.lineTo(13.9, 13.8)
+                                ctx.lineTo(13.9, 8.0)
+                                ctx.stroke()
+                                ctx.restore()
+                            }
+                        }
+
+                        // Subtle corner badge when sessions await notes or failed to sync
+                        Rectangle {
+                            visible: notionTabBtn.syncErrors > 0 || notionTabBtn.unannotated > 0
+                            width: Style.space(7)
+                            height: Style.space(7)
+                            radius: width / 2
+                            anchors.top: parent.top
+                            anchors.right: parent.right
+                            anchors.topMargin: Style.space(4)
+                            anchors.rightMargin: Style.space(4)
+                            color: notionTabBtn.syncErrors > 0 ? "#ef4444" : Commons.Color.accent
+                        }
+
+                        MouseArea {
+                            id: notionTabMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.setTab(2)
+                        }
+
+                        PanelToolTip {
+                            visible: notionTabMouse.containsMouse
+                            text: notionTabBtn.syncErrors > 0
+                                ? ("Notion Sync · " + notionTabBtn.syncErrors + " failed")
+                                : (notionTabBtn.unannotated > 0
+                                    ? ("Notion Sync · " + notionTabBtn.unannotated + " to annotate")
+                                    : "Notion Sync")
+                        }
+                    }
                 }
 
                 StackLayout {
@@ -464,7 +579,7 @@ Panel {
                                 color: root.surface
                                 border.width: 1
                                 border.color: root.running
-                                    ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.45)
+                                    ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
                                     : root.hairline
 
                                 Behavior on border.color { ColorAnimation { duration: 200 } }
@@ -505,7 +620,7 @@ Panel {
                                                 font.family: Style.font.family
                                                 font.pixelSize: Style.font.displayLarge * 1.6
                                                 font.bold: true
-                                                color: root.running ? Color.accent : root.fg
+                                                color: root.running ? Commons.Color.accent : root.fg
                                                 Behavior on color { ColorAnimation { duration: 200 } }
                                             }
 
@@ -612,7 +727,7 @@ Panel {
                                                         width: Style.space(7)
                                                         height: width
                                                         radius: width / 2
-                                                        color: index < done ? Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
+                                                        color: index < done ? Commons.Color.accent : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
                                                     }
                                                 }
                                             }
@@ -630,7 +745,7 @@ Panel {
                                             width: parent.width * root.timerProgress
                                             height: parent.height
                                             radius: height / 2
-                                            color: Color.accent
+                                            color: Commons.Color.accent
                                             Behavior on width { NumberAnimation { duration: 300 } }
                                         }
                                     }
@@ -665,17 +780,17 @@ Panel {
                                             Layout.preferredHeight: Style.space(28)
                                             radius: Style.space(6)
                                             color: root.pomodoroSettingsOpen
-                                                ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.25)
+                                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
                                                 : (pomoGearMouse.containsMouse ? root.surfaceHover : root.surface)
                                             border.width: 1
-                                            border.color: root.pomodoroSettingsOpen ? Color.accent : root.hairline
+                                            border.color: root.pomodoroSettingsOpen ? Commons.Color.accent : root.hairline
 
                                             Text {
                                                 anchors.centerIn: parent
                                                 text: "󰒓"
                                                 font.family: Style.font.family
                                                 font.pixelSize: Style.font.bodySmall
-                                                color: root.pomodoroSettingsOpen ? Color.accent : root.fg
+                                                color: root.pomodoroSettingsOpen ? Commons.Color.accent : root.fg
                                             }
 
                                             MouseArea {
@@ -701,7 +816,7 @@ Panel {
                                         radius: Style.space(10)
                                         color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
                                         border.width: 1
-                                        border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+                                        border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35)
 
                                         Column {
                                             id: pomoSettingsCol
@@ -719,7 +834,7 @@ Panel {
                                                     font.family: Style.font.family
                                                     font.pixelSize: Style.font.caption
                                                     font.bold: true
-                                                    color: Color.accent
+                                                    color: Commons.Color.accent
                                                 }
 
                                                 Item { Layout.fillWidth: true }
@@ -814,10 +929,10 @@ Panel {
                                             Layout.preferredHeight: Style.space(36)
                                             radius: Style.space(8)
                                             color: root.running
-                                                ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, startMouse.containsMouse ? 0.30 : 0.20)
-                                                : (startMouse.containsMouse ? Qt.lighter(Color.accent, 1.12) : Color.accent)
+                                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, startMouse.containsMouse ? 0.30 : 0.20)
+                                                : (startMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.12) : Commons.Color.accent)
                                             border.width: root.running ? 1 : 0
-                                            border.color: Color.accent
+                                            border.color: Commons.Color.accent
 
                                             Text {
                                                 anchors.centerIn: parent
@@ -825,7 +940,7 @@ Panel {
                                                 font.family: Style.font.family
                                                 font.pixelSize: Style.font.body
                                                 font.bold: true
-                                                color: root.running ? Color.accent : Color.popups.background
+                                                color: root.running ? Commons.Color.accent : Commons.Color.popups.background
                                             }
 
                                             MouseArea {
@@ -1023,7 +1138,7 @@ Panel {
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.bodySmall
                                             font.bold: true
-                                            color: root.heatmapData.streakDays > 0 ? Color.accent : root.dim
+                                            color: root.heatmapData.streakDays > 0 ? Commons.Color.accent : root.dim
                                         }
                                     }
 
@@ -1071,8 +1186,8 @@ Panel {
                                                     implicitHeight: Style.space(4)
                                                     radius: height / 2
                                                     color: heatmapScrollBar.pressed
-                                                        ? Color.accent
-                                                        : (heatmapScrollBar.hovered ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.70) : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.28))
+                                                        ? Commons.Color.accent
+                                                        : (heatmapScrollBar.hovered ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.70) : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.28))
                                                     Behavior on color { ColorAnimation { duration: 150 } }
                                                 }
                                                 background: Item {
@@ -1142,15 +1257,15 @@ Panel {
                                                                     radius: Style.space(2)
                                                                     color: {
                                                                         if (modelData.isOutsideYear) return "transparent"
-                                                                        if (modelData.level === 4) return Color.accent
-                                                                        if (modelData.level === 3) return Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.75)
-                                                                        if (modelData.level === 2) return Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
-                                                                        if (modelData.level === 1) return Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.25)
+                                                                        if (modelData.level === 4) return Commons.Color.accent
+                                                                        if (modelData.level === 3) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.75)
+                                                                        if (modelData.level === 2) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.50)
+                                                                        if (modelData.level === 1) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
                                                                         if (modelData.isFuture) return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
                                                                         return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
                                                                     }
                                                                     border.width: (modelData.isToday || cellMouse.containsMouse) ? 1 : 0
-                                                                    border.color: cellMouse.containsMouse ? root.fg : Color.accent
+                                                                    border.color: cellMouse.containsMouse ? root.fg : Commons.Color.accent
 
                                                                     MouseArea {
                                                                         id: cellMouse
@@ -1217,7 +1332,7 @@ Panel {
                                                     radius: Style.space(2)
                                                     color: index === 0
                                                         ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.07)
-                                                        : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, modelData)
+                                                        : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, modelData)
                                                 }
                                             }
                                             Text {
@@ -1282,7 +1397,7 @@ Panel {
                                         radius: Style.space(6)
                                         color: badgeMouse.containsMouse ? root.surfaceHover : root.surface
                                         border.width: 1
-                                        border.color: root.consistencySettingsOpen ? Color.accent : root.hairline
+                                        border.color: root.consistencySettingsOpen ? Commons.Color.accent : root.hairline
 
                                         Text {
                                             id: goalBadgeText
@@ -1314,17 +1429,17 @@ Panel {
                                         Layout.preferredHeight: Style.space(24)
                                         radius: Style.space(6)
                                         color: root.consistencySettingsOpen
-                                            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.25)
+                                            ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
                                             : (consGearMouse.containsMouse ? root.surfaceHover : root.surface)
                                         border.width: 1
-                                        border.color: root.consistencySettingsOpen ? Color.accent : root.hairline
+                                        border.color: root.consistencySettingsOpen ? Commons.Color.accent : root.hairline
 
                                         Text {
                                             anchors.centerIn: parent
                                             text: "󰒓"
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.bodySmall
-                                            color: root.consistencySettingsOpen ? Color.accent : root.fg
+                                            color: root.consistencySettingsOpen ? Commons.Color.accent : root.fg
                                         }
 
                                         MouseArea {
@@ -1350,7 +1465,7 @@ Panel {
                                     radius: Style.space(8)
                                     color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
                                     border.width: 1
-                                    border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+                                    border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35)
 
                                     ColumnLayout {
                                         id: consSettingsCol
@@ -1397,10 +1512,10 @@ Panel {
                                                         height: Style.space(15)
                                                         radius: Style.space(4)
                                                         color: consistencyCard.cData.weekendsEnabled
-                                                            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+                                                            ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
                                                             : root.surface
                                                         border.width: 1
-                                                        border.color: consistencyCard.cData.weekendsEnabled ? Color.accent : root.dim
+                                                        border.color: consistencyCard.cData.weekendsEnabled ? Commons.Color.accent : root.dim
 
                                                         Text {
                                                             anchors.centerIn: parent
@@ -1409,7 +1524,7 @@ Panel {
                                                             font.family: Style.font.family
                                                             font.pixelSize: Style.font.caption * 0.9
                                                             font.bold: true
-                                                            color: Color.accent
+                                                            color: Commons.Color.accent
                                                         }
                                                     }
 
@@ -1523,7 +1638,7 @@ Panel {
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.caption
                                             font.bold: true
-                                            color: consistencyCard.cData.weekMetCount >= consistencyCard.cData.weekRequiredCount ? Color.accent : root.fg
+                                            color: consistencyCard.cData.weekMetCount >= consistencyCard.cData.weekRequiredCount ? Commons.Color.accent : root.fg
                                         }
                                     }
 
@@ -1541,13 +1656,13 @@ Panel {
                                                 Layout.preferredHeight: Style.space(54)
                                                 radius: Style.space(7)
                                                 color: {
-                                                    if (modelData.met) return Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+                                                    if (modelData.met) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
                                                     if (modelData.isRestDay) return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.02)
                                                     return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
                                                 }
                                                 border.width: modelData.isToday ? 2 : (modelData.met ? 1.5 : 0)
                                                 border.color: modelData.met
-                                                    ? Color.accent
+                                                    ? Commons.Color.accent
                                                     : (modelData.isToday ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.85) : "transparent")
 
                                                 // Dashed border for Rest Days (┌ ─ ─ ┐)
@@ -1591,7 +1706,7 @@ Panel {
                                                         font.pixelSize: Style.font.caption * 0.92
                                                         font.bold: modelData.isToday || modelData.met
                                                         color: modelData.met
-                                                            ? Color.accent
+                                                            ? Commons.Color.accent
                                                             : (modelData.isToday ? root.fg : (modelData.isRestDay ? root.faint : root.dim))
                                                     }
 
@@ -1603,7 +1718,7 @@ Panel {
                                                         font.pixelSize: Style.font.caption
                                                         font.bold: modelData.met || modelData.isToday
                                                         color: modelData.met
-                                                            ? Color.accent
+                                                            ? Commons.Color.accent
                                                             : (modelData.isToday ? root.fg : (modelData.isRestDay ? root.faint : root.dim))
                                                     }
 
@@ -1615,7 +1730,7 @@ Panel {
                                                         font.family: Style.font.family
                                                         font.pixelSize: Style.font.caption * 0.88
                                                         font.bold: modelData.met
-                                                        color: modelData.met ? Color.accent : (modelData.isToday ? root.dim : root.faint)
+                                                        color: modelData.met ? Commons.Color.accent : (modelData.isToday ? root.dim : root.faint)
                                                     }
                                                 }
 
@@ -1656,7 +1771,7 @@ Panel {
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.caption
                                         font.bold: true
-                                        color: consistencyCard.cData.hitRate30 >= 80 ? Color.accent : root.fg
+                                        color: consistencyCard.cData.hitRate30 >= 80 ? Commons.Color.accent : root.fg
                                     }
                                 }
                             }
@@ -2004,8 +2119,8 @@ Panel {
                             border.color: root.hairline
 
                             readonly property var qData: root.sessionQualityData
-                            readonly property color deepCol: Color.accent
-                            readonly property color focusedCol: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
+                            readonly property color deepCol: Commons.Color.accent
+                            readonly property color focusedCol: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.50)
                             readonly property color shallowCol: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.22)
 
                             ColumnLayout {
@@ -2034,7 +2149,7 @@ Panel {
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.caption
                                         font.bold: true
-                                        color: qualityCard.qData.deepPct >= 50 ? Color.accent : root.dim
+                                        color: qualityCard.qData.deepPct >= 50 ? Commons.Color.accent : root.dim
                                     }
                                 }
 
@@ -2098,7 +2213,7 @@ Panel {
                                             color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
                                             border.width: isDeep && modelData.seconds > 0 ? 1.5 : 1
                                             border.color: isDeep && modelData.seconds > 0
-                                                ? Color.accent
+                                                ? Commons.Color.accent
                                                 : root.hairline
 
                                             Column {
@@ -2162,6 +2277,14 @@ Panel {
                             }
                         }
                     }
+
+                    // =========================================================
+                    // TAB 3: NOTION SYNC
+                    // =========================================================
+                    NotionTab {
+                        id: notionTab
+                        panel: root
+                    }
                 }
             }
 
@@ -2184,7 +2307,7 @@ Panel {
                 height: Math.max(tagMenuCol.implicitHeight + Style.space(16), root.activeColorTarget.length > 0 ? (root.paletteTargetY + (typeof colorPaletteCard !== "undefined" && colorPaletteCard && colorPaletteCard.implicitHeight > 0 ? colorPaletteCard.implicitHeight : Style.space(200)) + Style.space(12)) : 0)
                 Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
                 radius: Style.space(10)
-                color: Color.popups.background
+                color: Commons.Color.popups.background
                 border.width: 1
                 border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
                 visible: opacity > 0
@@ -2216,7 +2339,7 @@ Panel {
                             radius: Style.space(15)
                             readonly property color previewCol: root.newTagColor.length > 0
                                 ? root.newTagColor
-                                : (tagInput.text.trim().length > 0 ? Model.tagColor(tagInput.text.trim(), root.w ? root.w.tagColors : null) : Color.accent)
+                                : (tagInput.text.trim().length > 0 ? Model.tagColor(tagInput.text.trim(), root.w ? root.w.tagColors : null) : Commons.Color.accent)
                             color: previewCol
                             border.width: root.activeColorTarget === "__new__" ? 2 : 1
                             border.color: root.activeColorTarget === "__new__" ? root.fg : Qt.rgba(0, 0, 0, 0.25)
@@ -2266,13 +2389,13 @@ Panel {
                             Layout.preferredHeight: Style.space(30)
                             radius: Style.space(6)
                             readonly property bool can: tagInput.text.trim().length > 0
-                            color: can ? Color.accent : root.surface
+                            color: can ? Commons.Color.accent : root.surface
                             Text {
                                 anchors.centerIn: parent
                                 text: "󰐕"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.icon
-                                color: parent.can ? Color.popups.background : root.dim
+                                color: parent.can ? Commons.Color.popups.background : root.dim
                             }
                             MouseArea {
                                 anchors.fill: parent
@@ -2317,7 +2440,7 @@ Panel {
                             height: tagMenuList.rowH
                             radius: Style.space(6)
                             color: isColorTarget
-                                ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
                                 : (sel ? Qt.rgba(tagCol.r, tagCol.g, tagCol.b, 0.18)
                                        : (tagRowItem.isHovered ? root.surfaceHover : "transparent"))
 
@@ -2350,7 +2473,7 @@ Panel {
                                     radius: Style.space(6)
                                     color: tagCol
                                     border.width: isColorTarget ? 2 : (dotMouse.containsMouse ? 1.5 : 1)
-                                    border.color: isColorTarget ? Color.accent : (dotMouse.containsMouse ? root.fg : Qt.rgba(0, 0, 0, 0.2))
+                                    border.color: isColorTarget ? Commons.Color.accent : (dotMouse.containsMouse ? root.fg : Qt.rgba(0, 0, 0, 0.2))
 
                                     MouseArea {
                                         id: dotMouse
@@ -2387,7 +2510,7 @@ Panel {
                                     text: "󰏘"
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.body * 1.25
-                                    color: isColorTarget ? Color.accent : (palIconMouse.containsMouse ? Color.accent : root.dim)
+                                    color: isColorTarget ? Commons.Color.accent : (palIconMouse.containsMouse ? Commons.Color.accent : root.dim)
 
                                     MouseArea {
                                         id: palIconMouse
@@ -2421,7 +2544,7 @@ Panel {
                                     text: "󰀼"
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.body * 1.25
-                                    color: trashMouse.containsMouse ? Color.accent : root.dim
+                                    color: trashMouse.containsMouse ? Commons.Color.accent : root.dim
 
                                     MouseArea {
                                         id: trashMouse

@@ -187,22 +187,237 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "study-tracker-test-"));
 try {
     const freshDir = path.join(tmpRoot, "fresh", "study-tracker");
     const freshFile = path.join(freshDir, "data.json");
-    execFileSync("sh", ["-c", `umask 022; ${shellCmd}`, "sh", freshDir, freshFile]);
+    const freshNotion = path.join(freshDir, "notion.json");
+    execFileSync("sh", ["-c", `umask 022; ${shellCmd}`, "sh", freshDir, freshFile, freshNotion]);
     assert.strictEqual(fs.statSync(freshDir).mode & 0o777, 0o700);
     assert.strictEqual(fs.statSync(freshFile).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(freshNotion).mode & 0o777, 0o600);
 
     const existingDir = path.join(tmpRoot, "existing");
     const existingFile = path.join(existingDir, "data.json");
+    const existingNotion = path.join(existingDir, "notion.json");
     fs.mkdirSync(existingDir, 0o755);
     fs.chmodSync(existingDir, 0o755);
     fs.writeFileSync(existingFile, '{"history":[{"id":"1"}]}', { mode: 0o644 });
     fs.chmodSync(existingFile, 0o644);
-    execFileSync("sh", ["-c", `umask 022; ${shellCmd}`, "sh", existingDir, existingFile]);
+    fs.writeFileSync(existingNotion, '{"token":"secret"}', { mode: 0o644 });
+    fs.chmodSync(existingNotion, 0o644);
+    execFileSync("sh", ["-c", `umask 022; ${shellCmd}`, "sh", existingDir, existingFile, existingNotion]);
     assert.strictEqual(fs.statSync(existingDir).mode & 0o777, 0o700);
     assert.strictEqual(fs.statSync(existingFile).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(existingNotion).mode & 0o777, 0o600);
     assert.strictEqual(fs.readFileSync(existingFile, "utf8"), '{"history":[{"id":"1"}]}');
+    assert.strictEqual(fs.readFileSync(existingNotion, "utf8"), '{"token":"secret"}');
 } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
 
-console.log("All Model.js tests passed.");
+// 10. Notion.js: ID extraction, schema inspection, payloads, and offline queue
+const notionCode = fs.readFileSync(__dirname + "/Notion.js", "utf8");
+const Notion = {};
+vm.runInNewContext(notionCode, Notion);
+
+assert.strictEqual(
+    Notion.extractDatabaseId("https://www.notion.so/myws/Study-Log-0123456789abcdef0123456789abcdef?v=fedcba9876543210fedcba9876543210"),
+    "01234567-89ab-cdef-0123-456789abcdef"
+);
+assert.strictEqual(
+    Notion.extractDatabaseId("01234567-89AB-CDEF-0123-456789ABCDEF"),
+    "01234567-89ab-cdef-0123-456789abcdef"
+);
+assert.strictEqual(Notion.extractDatabaseId("not-a-db-id"), "");
+
+assert.strictEqual(Notion.sessionDepthLabel(22 * 60), "Shallow");
+assert.strictEqual(Notion.sessionDepthLabel(23 * 60), "Focused");
+assert.strictEqual(Notion.sessionDepthLabel(48 * 60), "Deep");
+assert.strictEqual(Notion.formatSessionTitle("Math", 25 * 60), "Math · 25m");
+assert.strictEqual(Notion.formatSessionTitle("Coding", 90 * 60), "Coding · 1h 30m");
+assert.strictEqual(Notion.hexToNotionColor("#3b82f6"), "blue");
+assert.strictEqual(Notion.hexToNotionColor("#ef4444"), "red");
+assert.strictEqual(Notion.hexToNotionColor("#10b981"), "green");
+
+// Schema inspection: Description uses title column by default; strictly additive missingPatch
+const emptyDb = {
+    title: [{ plain_text: "My Study Log" }],
+    properties: {
+        Description: { id: "title", type: "title" },
+        "Custom Note": { id: "c_custom", type: "checkbox" }
+    }
+};
+const inspectedEmpty = Notion.inspectDatabaseSchema(emptyDb, null, null, ["Math", "Coding"], (t) => Model.tagColor(t, null));
+assert.strictEqual(inspectedEmpty.dbTitle, "My Study Log");
+assert.strictEqual(inspectedEmpty.titleProp, "Description");
+assert.strictEqual(inspectedEmpty.descriptionIsTitle, true);
+assert.strictEqual(inspectedEmpty.hasMissing, true);
+assert.deepStrictEqual(Array.from(inspectedEmpty.missingNames), ["Tag", "Duration", "Confidence", "Depth", "Date"]);
+assert.strictEqual(inspectedEmpty.missingPatch["Custom Note"], undefined);
+assert.strictEqual(inspectedEmpty.missingPatch.Tag.select.options.length, 2);
+
+const fullDb = {
+    title: [{ plain_text: "My Study Log" }],
+    properties: {
+        Tag: { id: "p_tag", type: "select" },
+        Duration: { id: "p_dur", type: "number" },
+        Description: { id: "title", type: "title" },
+        Confidence: { id: "p_conf", type: "select" },
+        Depth: { id: "p_dep", type: "select" },
+        Date: { id: "p_date", type: "date" }
+    }
+};
+const inspectedFull = Notion.inspectDatabaseSchema(fullDb);
+assert.strictEqual(inspectedFull.hasMissing, false);
+assert.strictEqual(inspectedFull.descriptionIsTitle, true);
+
+// User renames Description -> Notes (title) and deletes Depth in Notion
+const modifiedDb = {
+    title: [{ plain_text: "My Study Log" }],
+    properties: {
+        Tag: { id: "p_tag", type: "select" },
+        Duration: { id: "p_dur", type: "number" },
+        Notes: { id: "title", type: "title" },
+        Confidence: { id: "p_conf", type: "select" },
+        Date: { id: "p_date", type: "date" }
+    }
+};
+const inspectedMod = Notion.inspectDatabaseSchema(modifiedDb, null, inspectedFull);
+assert.strictEqual(inspectedMod.columns.description.exists, true);
+assert.strictEqual(inspectedMod.columns.description.name, "Notes");
+assert.strictEqual(inspectedMod.columns.depth.exists, false);
+
+// Payload omits deleted Depth column, leaves title blank until annotated, and writes to renamed Notes title
+const qItem = Notion.createQueueItem(50 * 60, new Date(2026, 9, 14, 0, 20, 0), "Math, Linear", "pomodoro");
+const createPayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, inspectedMod);
+assert.deepStrictEqual(Array.from(createPayload.properties.Notes.title), []);
+assert.strictEqual(createPayload.properties.Tag.select.name, "Math  Linear"); // comma sanitized
+assert.strictEqual(createPayload.properties.Duration.number, 50);
+assert.strictEqual(createPayload.properties.Depth, undefined); // omitted cleanly
+assert.ok(createPayload.properties.Date.date.start && createPayload.properties.Date.date.end);
+
+// Offline annotation merges into pending_create; synced annotation becomes pending_update and prunes after sync
+let queue = [qItem];
+queue = Notion.applyAnnotation(queue, qItem.id, "Eigenvalues ch. 4", "Getting There");
+assert.strictEqual(queue[0].syncStatus, "pending_create");
+assert.strictEqual(queue[0].annotated, true);
+const offlineCreatePayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", queue[0], inspectedMod);
+assert.strictEqual(offlineCreatePayload.properties.Notes.title[0].text.content, "Eigenvalues ch. 4");
+assert.strictEqual(offlineCreatePayload.properties.Confidence.select.name, "Getting There");
+queue = Notion.markSyncResult(queue, qItem.id, { ok: true, pageId: "pg_1", wasCreate: true, includedAnnotation: true });
+assert.strictEqual(queue.length, 0); // pruned once both synced and annotated
+
+// Live auto-create -> user annotates later -> patch -> pruned
+const qItem2 = Notion.createQueueItem(25 * 60, now, "Physics", "pomodoro");
+let q2 = [qItem2];
+q2 = Notion.markSyncResult(q2, qItem2.id, { ok: true, pageId: "pg_2", wasCreate: true, includedAnnotation: false });
+assert.strictEqual(q2.length, 1);
+assert.strictEqual(q2[0].syncStatus, "synced");
+assert.strictEqual(Notion.nextPendingItem(q2), null);
+q2 = Notion.applyAnnotation(q2, qItem2.id, "Kinematics", "Confident");
+assert.strictEqual(q2[0].syncStatus, "pending_update");
+const updPayload = Notion.buildUpdatePagePayload(q2[0], inspectedMod);
+assert.strictEqual(updPayload.properties.Notes.title[0].text.content, "Kinematics");
+assert.strictEqual(updPayload.properties.Confidence.select.name, "Confident");
+q2 = Notion.markSyncResult(q2, qItem2.id, { ok: true, pageId: "pg_2", wasCreate: false });
+assert.strictEqual(q2.length, 0);
+
+// Failing item skipped by excludeIds in same sync pass
+const qItem3 = Notion.createQueueItem(15 * 60, now, "Reading", "tracker");
+let q3 = [qItem3];
+q3 = Notion.markSyncResult(q3, qItem3.id, { ok: false, error: "Offline" });
+assert.strictEqual(q3[0].syncStatus, "error");
+assert.strictEqual(Notion.nextPendingItem(q3).id, qItem3.id);
+assert.strictEqual(Notion.nextPendingItem(q3, { [qItem3.id]: true }), null);
+
+// Page link detection + auto-create database payload (exact 6 columns in requested order)
+assert.strictEqual(
+    Notion.isPageNotDatabaseError(400, { message: "Provided ID x is a page, not a database. Use the retrieve page API instead" }, ""),
+    true
+);
+assert.strictEqual(Notion.isPageNotDatabaseError(404, { message: "Could not find database" }, ""), false);
+const createDbBody = Notion.buildCreateDatabasePayload("4290238f-d03e-801b-a993-dee44e14181f", null, ["Math", "Coding"], (t) => Model.tagColor(t, null));
+assert.strictEqual(createDbBody.parent.page_id, "4290238f-d03e-801b-a993-dee44e14181f");
+assert.strictEqual(createDbBody.is_inline, true);
+assert.strictEqual(createDbBody.description, undefined);
+assert.deepStrictEqual(Object.keys(createDbBody.properties), ["Tag", "Duration", "Description", "Confidence", "Depth", "Date"]);
+assert.ok(createDbBody.properties.Description && createDbBody.properties.Description.title);
+assert.strictEqual(createDbBody.properties.Session, undefined);
+assert.strictEqual(createDbBody.properties.Tag.select.options.length, 2);
+assert.strictEqual(createDbBody.properties.Confidence.select.options.length, 3);
+assert.strictEqual(createDbBody.properties.Depth.select.options.length, 3);
+
+const calloutBody = Notion.buildTipCalloutPayload();
+assert.strictEqual(calloutBody.children[0].type, "callout");
+assert.strictEqual(calloutBody.children[0].callout.icon.emoji, "💡");
+assert.ok(calloutBody.children[0].callout.rich_text[0].text.content.includes("Drag columns"));
+
+// Empty update payload omits blank fields so Notion edits are never wiped
+const partialUpd = Notion.buildUpdatePagePayload({ description: "", confidence: "Confident" }, inspectedMod);
+assert.strictEqual(partialUpd.properties.Notes, undefined);
+assert.strictEqual(partialUpd.properties.Confidence.select.name, "Confident");
+const emptyUpd = Notion.buildUpdatePagePayload({ description: "", confidence: "" }, inspectedMod);
+assert.deepStrictEqual(Object.keys(emptyUpd.properties), []);
+
+// Annotating while POST /pages is in flight triggers follow-up pending_update
+const inFlightItem = Notion.createQueueItem(25 * 60, now, "Math", "pomodoro");
+let qInFlight = Notion.applyAnnotation([inFlightItem], inFlightItem.id, "Vectors", "Getting There");
+qInFlight = Notion.markSyncResult(qInFlight, inFlightItem.id, {
+    ok: true,
+    pageId: "pg_inflight",
+    wasCreate: true,
+    includedAnnotation: false
+});
+assert.strictEqual(qInFlight.length, 1);
+assert.strictEqual(qInFlight[0].syncStatus, "pending_update");
+assert.strictEqual(qInFlight[0].pageId, "pg_inflight");
+
+// dismissItem prunes synced items and keeps unsynced items queued with annotated=true
+const syncedDismiss = Notion.markSyncResult([Notion.createQueueItem(20 * 60, now, "Coding", "tracker")], "x", { ok: true });
+assert.strictEqual(syncedDismiss.length, 1);
+const unsynced = Notion.createQueueItem(20 * 60, now, "Coding", "tracker");
+let qDismiss = Notion.dismissItem([unsynced], unsynced.id);
+assert.strictEqual(qDismiss.length, 1);
+assert.strictEqual(qDismiss[0].annotated, true);
+assert.strictEqual(qDismiss[0].syncStatus, "pending_create");
+qDismiss = Notion.markSyncResult(qDismiss, unsynced.id, { ok: true, pageId: "pg_d", wasCreate: true, includedAnnotation: false });
+assert.strictEqual(qDismiss.length, 0);
+
+const syncedForDismiss = Notion.createQueueItem(20 * 60, now, "Coding", "tracker");
+let qDismiss2 = Notion.markSyncResult([syncedForDismiss], syncedForDismiss.id, { ok: true, pageId: "pg_d2", wasCreate: true, includedAnnotation: false });
+assert.strictEqual(Notion.dismissItem(qDismiss2, syncedForDismiss.id).length, 0);
+
+// Legacy database with separate Session (title) + Description (rich_text)
+const legacyDb = {
+    title: [{ plain_text: "Legacy Log" }],
+    properties: {
+        Session: { id: "title", type: "title" },
+        Tag: { id: "p_tag", type: "select" },
+        Duration: { id: "p_dur", type: "number" },
+        Description: { id: "p_desc", type: "rich_text" },
+        Confidence: { id: "p_conf", type: "select" },
+        Depth: { id: "p_dep", type: "select" },
+        Date: { id: "p_date", type: "date" }
+    }
+};
+const inspectedLegacy = Notion.inspectDatabaseSchema(legacyDb);
+assert.strictEqual(inspectedLegacy.descriptionIsTitle, false);
+assert.strictEqual(inspectedLegacy.hasMissing, false);
+const legacyCreate = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", {
+    tag: "Physics",
+    durationSeconds: 30 * 60,
+    startIso: qItem.startIso,
+    endIso: qItem.endIso,
+    description: "Optics",
+    confidence: "Confident"
+}, inspectedLegacy);
+assert.strictEqual(legacyCreate.properties.Session.title[0].text.content, "Physics · 30m");
+assert.strictEqual(legacyCreate.properties.Description.rich_text[0].text.content, "Optics");
+const legacyUpd = Notion.buildUpdatePagePayload({ description: "Optics ch. 2", confidence: "" }, inspectedLegacy);
+assert.strictEqual(legacyUpd.properties.Description.rich_text[0].text.content, "Optics ch. 2");
+assert.strictEqual(legacyUpd.properties.Confidence, undefined);
+
+// parseNotionError formatting
+assert.strictEqual(Notion.parseNotionError(0, ""), "Offline or network unreachable");
+assert.ok(Notion.parseNotionError(401, '{"message":"API token is invalid."}').includes("Invalid Notion token"));
+assert.ok(Notion.parseNotionError(404, '{"message":"Could not find database"}').includes("shared it"));
+assert.ok(Notion.parseNotionError(429, "").includes("rate limit"));
+
+console.log("All Model.js and Notion.js tests passed.");

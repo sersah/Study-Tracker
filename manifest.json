@@ -16,6 +16,6 @@
     "displayName": "Study Tracker",
     "category": "Productivity",
     "allowMultiple": false,
-    "defaultSection": "center"
+    "defaultSection": "centerEnd"
   }
 }
