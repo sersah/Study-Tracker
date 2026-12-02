@@ -28,6 +28,12 @@ An Omarchy bar plugin for tracking study sessions, subjects, consistency goals, 
 - **Subject breakdown** as a donut chart
 - **Session depth** breakdown: *Deep*, *Focused*, *Shallow*
 
+### Notion Sync
+- Automatically logs ended sessions (default ≥ 10 min) to a Notion database with **Tag**, **Duration**, **Description**, **Confidence**, **Depth**, and **Date** (start–end)
+- 1-click **Setup Database** creates the database (from a page link) or adds missing columns without modifying your own custom columns
+- Built-in **Session Logs** queue in the Notion tab lets you add descriptions and confidence ratings (`Needs Review` / `Getting There` / `Confident`) immediately or after multiple sessions
+- Persists an offline retry queue and syncs automatically once back online
+
 ## Installation
 
 ```bash
@@ -40,6 +46,12 @@ Update or remove:
 omarchy plugin update io.github.sersah.study-tracker
 omarchy plugin remove io.github.sersah.study-tracker
 ```
+
+### Notion Setup
+1. Create an Internal Integration at [notion.so/my-integrations](https://www.notion.so/my-integrations) and copy the secret token.
+2. Open any Notion page (or an existing database), click `···` → **Connections** → add your integration, and copy its link.
+3. Open the Notion tab (right of **Statistics**), paste the token and link, then click **Setup Database** (creates an inline *Study Tracker* database if you pasted a page link, or adds any missing columns to an existing database).
+4. Drag columns into any order you prefer in Notion — you can freely reorder, rename, or add custom columns without breaking sync.
 
 ## Usage
 
@@ -59,23 +71,32 @@ omarchy plugin remove io.github.sersah.study-tracker
 | `m` | Switch mode (Pomodoro / Stopwatch) |
 | `t` | Open subjects |
 | `←` / `→` | Switch tabs |
+| `1` / `2` / `3` | Jump to Focus / Statistics / Notion |
 | `Esc` | Close the panel |
 
 ## Data
 
-All data is stored locally in a single JSON file:
+Session history is stored locally in:
 
 ```
 ~/.local/share/study-tracker/data.json
 ```
 
+Notion credentials and schema cache are stored separately (`chmod 600`) in:
+
+```
+~/.local/share/study-tracker/notion.json
+```
+
 ## Project structure
 
 ```
-BarWidget.qml     Status bar widget
+BarWidget.qml     Status bar widget & Notion sync client
 Panel.qml         Main panel UI
+NotionTab.qml     Notion session queue & setup tab
 ColorPicker.qml   Color picker component
-Model.js          Data and logic
+Model.js          Timer, stats & heatmap logic
+Notion.js         Notion API payload, schema & queue logic
 manifest.json     Plugin manifest
 test.js           Tests
 preview.png       Screenshot

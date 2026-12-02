@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "Model.js" as Model
+import "Notion.js" as Notion
 
 BarWidget {
     id: root
@@ -28,6 +29,46 @@ BarWidget {
     property int goalTargetBlocks: 2              // 1 .. 8
     property string goalBlockPreset: "deepWork"   // "deepWork" (50m) | "ultradian" (90m)
     property bool goalWeekendsEnabled: false      // false = Mon-Fri (Sat/Sun Rest/Bonus), true = Mon-Sun
+
+    // Notion Sync configuration (secrets stored separately in notion.json, mode 0600)
+    property bool notionEnabled: false
+    property string notionToken: ""
+    property string notionDatabaseInput: ""
+    property string notionDatabaseId: ""
+    property int notionMinMinutes: Notion.DEFAULT_MIN_MINUTES
+    property var notionColumnNames: Object.assign({}, Notion.DEFAULT_COLUMNS)
+    property var notionSchema: null
+    property var notionQueue: []
+    property bool notionBusy: false
+    property bool notionSyncInFlight: false
+    property string notionStatusMessage: ""
+    property bool notionStatusIsError: false
+
+    readonly property bool notionConfigured: root.notionToken.trim().length > 0 && root.notionDatabaseId.trim().length > 0
+    readonly property int notionUnannotatedCount: {
+        var n = 0
+        var q = root.notionQueue || []
+        for (var i = 0; i < q.length; i++) {
+            if (q[i] && !q[i].annotated) n++
+        }
+        return n
+    }
+    readonly property int notionErrorCount: {
+        var n = 0
+        var q = root.notionQueue || []
+        for (var i = 0; i < q.length; i++) {
+            if (q[i] && q[i].syncStatus === "error") n++
+        }
+        return n
+    }
+    readonly property int notionPendingSyncCount: {
+        var n = 0
+        var q = root.notionQueue || []
+        for (var i = 0; i < q.length; i++) {
+            if (q[i] && (q[i].syncStatus === "pending_create" || q[i].syncStatus === "pending_update" || q[i].syncStatus === "error")) n++
+        }
+        return n
+    }
 
     property int remainingSeconds: 1500
     property int elapsedSeconds: 0
@@ -66,14 +107,18 @@ BarWidget {
     // -------------------------------------------------------------------------
     readonly property string dataDir: Quickshell.env("HOME") + "/.local/share/study-tracker"
     readonly property string dataPath: dataDir + "/data.json"
+    readonly property string notionConfigPath: dataDir + "/notion.json"
     property bool storageReady: false
+    property bool notionConfigReady: false
+    property bool notionSyncPendingAgain: false
 
     Process {
         id: ensureDir
-        command: ["sh", "-c", "mkdir -m 700 -p \"$1\" && chmod 700 \"$1\" && (umask 077 && touch \"$2\") && chmod 600 \"$2\"", "sh", root.dataDir, root.dataPath]
+        command: ["sh", "-c", "mkdir -m 700 -p \"$1\" && chmod 700 \"$1\" && (umask 077 && touch \"$2\") && chmod 600 \"$2\" && if [ -n \"$3\" ]; then (umask 077 && touch \"$3\") && chmod 600 \"$3\"; fi", "sh", root.dataDir, root.dataPath, root.notionConfigPath]
         onExited: function(exitCode) {
             if (exitCode === 0) {
                 dataFile.path = root.dataPath
+                notionConfigFile.path = root.notionConfigPath
             } else {
                 console.warn("StudyTracker: failed to secure storage permissions (exit code " + exitCode + "), sessions will not be persisted.")
             }
@@ -95,6 +140,9 @@ BarWidget {
                         root.history = []
                         root.storageReady = true
                         root.saveToDisk()
+                    }
+                    if (parsed && Array.isArray(parsed.notionQueue)) {
+                        root.notionQueue = parsed.notionQueue
                     }
                     var hadPending = false
                     if (parsed && parsed.pendingSession && parsed.pendingSession.duration >= 60) {
@@ -154,6 +202,7 @@ BarWidget {
                 if (hadPending) {
                     root.saveToDisk()
                 }
+                root.maybeAutoSyncNotion()
             } catch (e) {
                 console.warn("StudyTracker: data.json read error, preserving file:", e)
                 root.notify("Study Tracker Error", "data.json is corrupt! Sessions are NOT being saved.")
@@ -168,6 +217,51 @@ BarWidget {
             root.history = []
             root.storageReady = true
             root.saveToDisk()
+            root.maybeAutoSyncNotion()
+        }
+    }
+
+    FileView {
+        id: notionConfigFile
+        printErrors: false
+        atomicWrites: true
+        onLoaded: {
+            try {
+                var content = text()
+                if (content && content.length > 0) {
+                    var parsed = JSON.parse(content)
+                    if (parsed && typeof parsed === "object") {
+                        if (typeof parsed.enabled === "boolean") root.notionEnabled = parsed.enabled
+                        if (typeof parsed.token === "string") root.notionToken = parsed.token
+                        if (typeof parsed.databaseInput === "string") root.notionDatabaseInput = parsed.databaseInput
+                        var extracted = Notion.extractDatabaseId(parsed.databaseId || parsed.databaseInput || "")
+                        root.notionDatabaseId = extracted
+                        if (typeof parsed.minMinutes === "number" && parsed.minMinutes >= 1 && parsed.minMinutes <= 180) {
+                            root.notionMinMinutes = Math.round(parsed.minMinutes)
+                        }
+                        if (parsed.columnNames && typeof parsed.columnNames === "object") {
+                            root.notionColumnNames = Notion.normalizeColumnNames(parsed.columnNames)
+                        }
+                        if (parsed.schema && typeof parsed.schema === "object") {
+                            root.notionSchema = parsed.schema
+                        }
+                    }
+                }
+                root.notionConfigReady = true
+                root.maybeAutoSyncNotion()
+            } catch (e) {
+                console.warn("StudyTracker: notion.json read error, preserving file:", e)
+                root.notionStatusIsError = true
+                root.notionStatusMessage = "notion.json is corrupt — re-enter credentials to overwrite."
+            }
+        }
+        onLoadFailed: function(error) {
+            if (error !== FileViewError.FileNotFound) {
+                console.warn("StudyTracker: notion.json read failed with error:", error)
+                return
+            }
+            root.notionConfigReady = true
+            root.maybeAutoSyncNotion()
         }
     }
 
@@ -187,6 +281,7 @@ BarWidget {
             goalTargetBlocks: root.goalTargetBlocks,
             goalBlockPreset: root.goalBlockPreset,
             goalWeekendsEnabled: root.goalWeekendsEnabled,
+            notionQueue: root.notionQueue,
             pendingSession: (root.isStudySession && root.sessionDuration >= 60) ? {
                 duration: root.sessionDuration,
                 tag: root.activeTag || "General",
@@ -195,6 +290,47 @@ BarWidget {
             lastSaved: new Date().toISOString()
         }
         dataFile.setText(JSON.stringify(payload, null, 2))
+    }
+
+    function saveNotionConfigToDisk() {
+        if (!root.notionConfigReady) return
+        var payload = {
+            enabled: root.notionEnabled,
+            token: root.notionToken,
+            databaseInput: root.notionDatabaseInput,
+            databaseId: root.notionDatabaseId,
+            minMinutes: root.notionMinMinutes,
+            columnNames: root.notionColumnNames,
+            schema: root.notionSchema
+        }
+        notionConfigFile.setText(JSON.stringify(payload, null, 2))
+    }
+
+    function saveNotionConfig(updates) {
+        if (!updates) return
+        // Allow explicit credential re-entry to recover from a corrupt notion.json
+        if ((typeof updates.token === "string" && updates.token.trim().length > 0)
+            || (typeof updates.databaseInput === "string" && updates.databaseInput.trim().length > 0)) {
+            root.notionConfigReady = true
+        }
+        if (typeof updates.enabled === "boolean") root.notionEnabled = updates.enabled
+        if (typeof updates.token === "string") root.notionToken = updates.token.trim()
+        if (typeof updates.databaseInput === "string") {
+            root.notionDatabaseInput = updates.databaseInput.trim()
+            var nextId = Notion.extractDatabaseId(root.notionDatabaseInput)
+            if (nextId !== root.notionDatabaseId) {
+                root.notionDatabaseId = nextId
+                root.notionSchema = null
+            }
+        }
+        if (typeof updates.minMinutes === "number") {
+            root.notionMinMinutes = Math.max(1, Math.min(180, Math.round(updates.minMinutes)))
+        }
+        if (updates.columnNames && typeof updates.columnNames === "object") {
+            root.notionColumnNames = Notion.normalizeColumnNames(updates.columnNames)
+            root.notionSchema = null
+        }
+        root.saveNotionConfigToDisk()
     }
 
     function setConsistencyConfig(updates) {
@@ -210,6 +346,285 @@ BarWidget {
         if (typeof updates.goalWeekendsEnabled === "boolean")
             root.goalWeekendsEnabled = updates.goalWeekendsEnabled
         root.saveToDisk()
+    }
+
+    // -------------------------------------------------------------------------
+    // Notion API Client & Offline Queue
+    // -------------------------------------------------------------------------
+    Component {
+        id: notionTimeoutComp
+        Timer {
+            interval: 15000
+            repeat: false
+        }
+    }
+
+    function notionRequest(method, path, bodyObj, callback) {
+        var token = root.notionToken.trim()
+        if (!token) {
+            callback(false, 0, null, "Notion integration token is missing")
+            return
+        }
+        var xhr = new XMLHttpRequest()
+        var done = false
+        var timer = notionTimeoutComp.createObject(root)
+        function finish(ok, status, data, err) {
+            if (done) return
+            done = true
+            if (timer) {
+                timer.stop()
+                timer.destroy()
+                timer = null
+            }
+            callback(ok, status, data, err)
+        }
+        if (timer) {
+            timer.triggered.connect(function() {
+                try { xhr.abort() } catch (e) {}
+                finish(false, 0, null, "Notion request timed out")
+            })
+            timer.start()
+        }
+        xhr.open(method, Notion.API_BASE + path, true)
+        xhr.setRequestHeader("Authorization", "Bearer " + token)
+        xhr.setRequestHeader("Notion-Version", Notion.API_VERSION)
+        xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE || done) return
+            var status = xhr.status || 0
+            var text = xhr.responseText || ""
+            var parsed = null
+            try {
+                if (text.length > 0) parsed = JSON.parse(text)
+            } catch (e) {}
+            if (status >= 200 && status < 300) {
+                finish(true, status, parsed, "")
+            } else {
+                finish(false, status, parsed, Notion.parseNotionError(status, text))
+            }
+        }
+        try {
+            xhr.send(bodyObj ? JSON.stringify(bodyObj) : null)
+        } catch (e) {
+            finish(false, 0, null, "Network request failed: " + e)
+        }
+    }
+
+    function applyInspectedSchema(dbData) {
+        var inspected = Notion.inspectDatabaseSchema(
+            dbData,
+            root.notionColumnNames,
+            root.notionSchema,
+            root.recentTags,
+            function(tag) { return Model.tagColor(tag, root.tagColors) }
+        )
+        root.notionSchema = inspected
+        // Keep columnNames in sync when a tracked column was renamed in Notion
+        var syncedNames = Object.assign({}, root.notionColumnNames)
+        var changed = false
+        for (var k in inspected.columns) {
+            if (inspected.columns[k] && inspected.columns[k].exists && inspected.columns[k].typeMatches) {
+                if (syncedNames[k] !== inspected.columns[k].name) {
+                    syncedNames[k] = inspected.columns[k].name
+                    changed = true
+                }
+            }
+        }
+        if (changed) root.notionColumnNames = syncedNames
+        root.saveNotionConfigToDisk()
+        return inspected
+    }
+
+    function testNotionConnection() {
+        if (!root.notionToken.trim()) {
+            root.notionStatusIsError = true
+            root.notionStatusMessage = "Paste your Notion integration token first."
+            return
+        }
+        if (!root.notionDatabaseId) {
+            root.notionStatusIsError = true
+            root.notionStatusMessage = "Invalid page or database link/ID."
+            return
+        }
+        root.notionBusy = true
+        root.notionStatusIsError = false
+        root.notionStatusMessage = "Checking connection…"
+        root.notionRequest("GET", "/databases/" + root.notionDatabaseId, null, function(ok, status, data, err) {
+            if (!ok) {
+                if (Notion.isPageNotDatabaseError(status, data, err)) {
+                    root.notionRequest("GET", "/pages/" + root.notionDatabaseId, null, function(pOk, pStatus, pData, pErr) {
+                        root.notionBusy = false
+                        if (!pOk) {
+                            root.notionStatusIsError = true
+                            root.notionStatusMessage = pErr
+                            return
+                        }
+                        root.notionStatusIsError = false
+                        root.notionStatusMessage = "Connected to page — click Setup Database to create \"Study Tracker\" inside it."
+                    })
+                    return
+                }
+                root.notionBusy = false
+                root.notionStatusIsError = true
+                root.notionStatusMessage = err
+                return
+            }
+            root.notionBusy = false
+            var inspected = root.applyInspectedSchema(data)
+            if (inspected.mismatches.length > 0) {
+                root.notionStatusIsError = true
+                root.notionStatusMessage = "Connected to \"" + inspected.dbTitle + "\" — type mismatch: " + inspected.mismatches.join(", ")
+            } else if (inspected.hasMissing) {
+                root.notionStatusIsError = false
+                root.notionStatusMessage = "Connected to \"" + inspected.dbTitle + "\" — missing: " + inspected.missingNames.join(", ") + ". Click Setup Database."
+            } else {
+                root.notionStatusIsError = false
+                root.notionStatusMessage = "Connected to \"" + inspected.dbTitle + "\" — all 6 columns ready."
+            }
+        })
+    }
+
+    function setupNotionColumns() {
+        if (!root.notionConfigured) {
+            root.notionStatusIsError = true
+            root.notionStatusMessage = "Enter token and page or database link first."
+            return
+        }
+        root.notionBusy = true
+        root.notionStatusIsError = false
+        root.notionStatusMessage = "Inspecting Notion target…"
+        root.notionRequest("GET", "/databases/" + root.notionDatabaseId, null, function(ok, status, data, err) {
+            if (!ok) {
+                if (Notion.isPageNotDatabaseError(status, data, err)) {
+                    var parentPageId = root.notionDatabaseId
+                    root.notionStatusMessage = "Creating \"Study Tracker\" database in page…"
+                    var createBody = Notion.buildCreateDatabasePayload(
+                        parentPageId,
+                        root.notionColumnNames,
+                        root.recentTags,
+                        function(tag) { return Model.tagColor(tag, root.tagColors) }
+                    )
+                    root.notionRequest("POST", "/databases", createBody, function(cOk, cStatus, cData, cErr) {
+                        root.notionBusy = false
+                        if (!cOk || !cData || !cData.id) {
+                            root.notionStatusIsError = true
+                            root.notionStatusMessage = cErr || "Failed to create database"
+                            return
+                        }
+                        root.notionDatabaseId = cData.id
+                        root.notionDatabaseInput = cData.url || cData.id
+                        var created = root.applyInspectedSchema(cData)
+                        root.notionStatusIsError = false
+                        root.notionStatusMessage = "Created \"" + created.dbTitle + "\" database with all 6 columns!"
+                        // Best-effort onboarding tip right below the inline database
+                        root.notionRequest("PATCH", "/blocks/" + parentPageId + "/children", Notion.buildTipCalloutPayload(), function() {})
+                    })
+                    return
+                }
+                root.notionBusy = false
+                root.notionStatusIsError = true
+                root.notionStatusMessage = err
+                return
+            }
+            var inspected = root.applyInspectedSchema(data)
+            if (!inspected.hasMissing) {
+                root.notionBusy = false
+                root.notionStatusIsError = false
+                root.notionStatusMessage = "All 6 columns already exist in \"" + inspected.dbTitle + "\"."
+                return
+            }
+            root.notionStatusMessage = "Adding " + inspected.missingNames.join(", ") + "…"
+            root.notionRequest("PATCH", "/databases/" + root.notionDatabaseId, { properties: inspected.missingPatch }, function(pOk, pStatus, pData, pErr) {
+                root.notionBusy = false
+                if (!pOk) {
+                    root.notionStatusIsError = true
+                    root.notionStatusMessage = pErr
+                    return
+                }
+                var after = root.applyInspectedSchema(pData)
+                root.notionStatusIsError = false
+                root.notionStatusMessage = "Ready! Added " + inspected.missingNames.length + " column(s) to \"" + after.dbTitle + "\"."
+            })
+        })
+    }
+
+    function maybeAutoSyncNotion() {
+        if (!root.storageReady || !root.notionConfigReady) return
+        if (root.notionEnabled && root.notionConfigured && root.notionPendingSyncCount > 0) {
+            root.syncNotionQueue()
+        }
+    }
+
+    function enqueueNotionSession(durationSeconds, endDate, tag, mode) {
+        if (!root.notionEnabled || !root.notionConfigured) return false
+        if (durationSeconds < root.notionMinMinutes * 60) return false
+        var item = Notion.createQueueItem(durationSeconds, endDate, tag, mode)
+        var next = (root.notionQueue || []).slice()
+        next.unshift(item)
+        root.notionQueue = next
+        root.saveToDisk()
+        root.syncNotionQueue()
+        return true
+    }
+
+    function annotateNotionSession(id, description, confidence) {
+        root.notionQueue = Notion.applyAnnotation(root.notionQueue, id, description, confidence)
+        root.saveToDisk()
+        root.syncNotionQueue()
+    }
+
+    function dismissNotionSession(id) {
+        root.notionQueue = Notion.dismissItem(root.notionQueue, id)
+        root.saveToDisk()
+    }
+
+    function syncNotionQueue() {
+        if (!root.notionEnabled || !root.notionConfigured) return
+        if (root.notionSyncInFlight) {
+            root.notionSyncPendingAgain = true
+            return
+        }
+        var failedThisPass = {}
+        function step() {
+            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass)
+            if (!item) {
+                root.notionSyncInFlight = false
+                if (root.notionSyncPendingAgain) {
+                    root.notionSyncPendingAgain = false
+                    Qt.callLater(root.syncNotionQueue)
+                }
+                return
+            }
+            root.notionSyncInFlight = true
+            var isCreate = !item.pageId
+            var hadAnnotation = Boolean((item.description && item.description.length > 0) || (item.confidence && item.confidence.length > 0))
+            var method = isCreate ? "POST" : "PATCH"
+            var path = isCreate ? "/pages" : ("/pages/" + item.pageId)
+            var payload = isCreate
+                ? Notion.buildCreatePagePayload(root.notionDatabaseId, item, root.notionSchema, root.notionColumnNames)
+                : Notion.buildUpdatePagePayload(item, root.notionSchema, root.notionColumnNames)
+
+            root.notionRequest(method, path, payload, function(ok, status, data, err) {
+                if (ok) {
+                    root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                        ok: true,
+                        pageId: (data && data.id) ? data.id : item.pageId,
+                        wasCreate: isCreate,
+                        includedAnnotation: hadAnnotation
+                    })
+                    root.saveToDisk()
+                } else {
+                    failedThisPass[item.id] = true
+                    root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                        ok: false,
+                        error: err
+                    })
+                    root.saveToDisk()
+                }
+                step()
+            })
+        }
+        step()
     }
 
     Component.onCompleted: {
@@ -252,10 +667,16 @@ BarWidget {
         root.isRunning = false
         if (root.pomodoroPhase === "work") {
             root.pomodoroCyclesCompleted += 1
-            root.notify("Pomodoro Finished! 🍅", "Great focus session! Time for a break.")
+            var loggedToNotion = false
             if (root.sessionDuration > 0) {
-                root.saveSessionRecord()
+                loggedToNotion = root.saveSessionRecord()
             }
+            root.notify(
+                "Pomodoro Finished! 🍅",
+                loggedToNotion
+                    ? "Logged to Notion! Open Study Tracker to add a note & confidence."
+                    : "Great focus session! Time for a break."
+            )
             var target = root.pomodoroCyclesTarget > 0 ? root.pomodoroCyclesTarget : 4
             if (root.pomodoroLongBreakDuration > 0 && root.pomodoroCyclesCompleted % target === 0) {
                 root.pomodoroPhase = "longBreak"
@@ -272,13 +693,12 @@ BarWidget {
     }
 
     function saveSessionRecord() {
-        if (root.sessionDuration <= 0) return
-        var records = Model.splitSessionRecords(
-            root.sessionDuration,
-            new Date(),
-            root.activeTag || "General",
-            root.activeMode
-        )
+        if (root.sessionDuration <= 0) return false
+        var dur = root.sessionDuration
+        var endDate = new Date()
+        var tag = root.activeTag || "General"
+        var mode = root.activeMode
+        var records = Model.splitSessionRecords(dur, endDate, tag, mode)
         var nextHistory = root.history.slice()
         for (var i = records.length - 1; i >= 0; i--) {
             nextHistory.unshift(records[i])
@@ -288,6 +708,7 @@ BarWidget {
         root.sessionDuration = 0
 
         root.saveToDisk()
+        return root.enqueueNotionSession(dur, endDate, tag, mode)
     }
 
     function phaseDuration(phase) {
