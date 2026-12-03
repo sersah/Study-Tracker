@@ -18,7 +18,7 @@ var DEFAULT_COLUMNS = {
 
 var COLUMN_TYPES = {
     tag: "select",
-    duration: "number",
+    duration: "formula",
     description: "title",
     confidence: "select",
     depth: "select",
@@ -239,12 +239,15 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
             found = { name: desiredName, prop: props[desiredName] };
         } else if (propByLowerName[desiredName.toLowerCase()]) {
             found = propByLowerName[desiredName.toLowerCase()];
-        } else if (hasOwn.call(prevIds, key) && prevIds[key] && propById[prevIds[key]] && propById[prevIds[key]].prop.type === expectedType) {
+        } else if (hasOwn.call(prevIds, key) && prevIds[key] && propById[prevIds[key]]
+            && (propById[prevIds[key]].prop.type === expectedType || (key === "duration" && propById[prevIds[key]].prop.type === "number"))) {
             found = propById[prevIds[key]];
         }
 
         if (found) {
-            var matchesType = found.prop.type === expectedType;
+            var matchesType = (key === "duration")
+                ? (found.prop.type === "formula" || found.prop.type === "number")
+                : (found.prop.type === expectedType);
             columns[key] = {
                 name: found.name,
                 id: found.prop.id || "",
@@ -265,8 +268,13 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
                 typeMatches: false
             };
             missingNames.push(desiredName);
-            missingPatch[desiredName] = buildColumnDefinition(key, seedTags, tagColorFn);
+            missingPatch[desiredName] = buildColumnDefinition(key, seedTags, tagColorFn, names.date);
         }
+    }
+
+    // Ensure a newly added Duration formula references the resolved Date column name (even if renamed)
+    if (missingPatch[names.duration] && columns.date && columns.date.name) {
+        missingPatch[names.duration] = buildColumnDefinition("duration", seedTags, tagColorFn, columns.date.name);
     }
 
     return {
@@ -283,7 +291,16 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
     };
 }
 
-function buildColumnDefinition(key, seedTags, tagColorFn) {
+// Notion Formula 2.0: formats Date start→end cleanly as "2h", "1h 30m", or "25m"
+function buildDurationFormula(dateColName) {
+    var col = String(dateColName || DEFAULT_COLUMNS.date).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return 'let(m, round(dateBetween(dateEnd(prop("' + col + '")), dateStart(prop("' + col + '")), "seconds") / 60), '
+        + 'if(empty(prop("' + col + '")) or m <= 0, "", '
+        + 'let(h, floor(m / 60), let(r, mod(m, 60), '
+        + 'if(h > 0, if(r > 0, format(h) + "h " + format(r) + "m", format(h) + "h"), format(r) + "m")))))';
+}
+
+function buildColumnDefinition(key, seedTags, tagColorFn, dateColName) {
     if (key === "tag") {
         var opts = [];
         var seen = Object.create(null);
@@ -300,7 +317,7 @@ function buildColumnDefinition(key, seedTags, tagColorFn) {
         }
         return { select: { options: opts } };
     }
-    if (key === "duration") return { number: { format: "number" } };
+    if (key === "duration") return { formula: { expression: buildDurationFormula(dateColName) } };
     if (key === "description") return { title: {} };
     if (key === "confidence") return { select: { options: CONFIDENCE_OPTIONS } };
     if (key === "depth") return { select: { options: DEPTH_OPTIONS } };
@@ -319,7 +336,7 @@ function buildCreateDatabasePayload(pageId, columnNames, seedTags, tagColorFn) {
     var props = {};
     for (var i = 0; i < COLUMN_ORDER.length; i++) {
         var key = COLUMN_ORDER[i];
-        props[names[key]] = buildColumnDefinition(key, seedTags, tagColorFn);
+        props[names[key]] = buildColumnDefinition(key, seedTags, tagColorFn, names.date);
     }
     return {
         parent: { type: "page_id", page_id: pageId },
@@ -369,8 +386,9 @@ function buildCreatePagePayload(databaseId, entry, schema, columnNames) {
         props[tagCol] = { select: { name: sanitizeSelectName(entry.tag) } };
     }
 
+    // Formula Duration is read-only (auto-computed from Date); only write Duration for legacy Number databases
     var durCol = resolveColumnForWrite("duration", schema, columnNames);
-    if (durCol) {
+    if (durCol && schema && schema.columns && schema.columns.duration && schema.columns.duration.type === "number") {
         props[durCol] = { number: Math.max(1, Math.round((entry.durationSeconds || 0) / 60)) };
     }
 

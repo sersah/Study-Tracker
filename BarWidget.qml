@@ -517,6 +517,11 @@ BarWidget {
                 return
             }
             root.notionBusy = false
+            if (data && (data.archived || data.in_trash)) {
+                root.notionStatusIsError = true
+                root.notionStatusMessage = "This database is in Notion's Trash. Click Setup Database to create a new one, or paste a page link."
+                return
+            }
             var inspected = root.applyInspectedSchema(data)
             if (inspected.mismatches.length > 0) {
                 root.notionStatusIsError = true
@@ -538,42 +543,54 @@ BarWidget {
             root.notionStatusMessage = "Enter token and page or database link first."
             return
         }
+        function createDatabaseInPage(parentPageId) {
+            root.notionStatusMessage = "Creating \"Study Tracker\" database in page…"
+            var createBody = Notion.buildCreateDatabasePayload(
+                parentPageId,
+                root.notionColumnNames,
+                root.recentTags,
+                function(tag) { return Model.tagColor(tag, root.tagColors) }
+            )
+            root.notionRequest("POST", "/databases", createBody, function(cOk, cStatus, cData, cErr) {
+                root.notionBusy = false
+                if (!cOk || !cData || !cData.id) {
+                    root.notionStatusIsError = true
+                    root.notionStatusMessage = cErr || "Failed to create database"
+                    return
+                }
+                root.notionDatabaseId = cData.id
+                root.notionDatabaseInput = cData.url || cData.id
+                var created = root.applyInspectedSchema(cData)
+                root.notionStatusIsError = false
+                root.notionStatusMessage = "Created \"" + created.dbTitle + "\" database with all 6 columns!"
+                    + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
+                root.notionSetupSucceeded()
+                // Best-effort onboarding tip right below the inline database
+                root.notionRequest("PATCH", "/blocks/" + parentPageId + "/children", Notion.buildTipCalloutPayload(), function() {})
+            })
+        }
         root.notionBusy = true
         root.notionStatusIsError = false
         root.notionStatusMessage = "Inspecting Notion target…"
         root.notionRequest("GET", "/databases/" + root.notionDatabaseId, null, function(ok, status, data, err) {
             if (!ok) {
                 if (Notion.isPageNotDatabaseError(status, data, err)) {
-                    var parentPageId = root.notionDatabaseId
-                    root.notionStatusMessage = "Creating \"Study Tracker\" database in page…"
-                    var createBody = Notion.buildCreateDatabasePayload(
-                        parentPageId,
-                        root.notionColumnNames,
-                        root.recentTags,
-                        function(tag) { return Model.tagColor(tag, root.tagColors) }
-                    )
-                    root.notionRequest("POST", "/databases", createBody, function(cOk, cStatus, cData, cErr) {
-                        root.notionBusy = false
-                        if (!cOk || !cData || !cData.id) {
-                            root.notionStatusIsError = true
-                            root.notionStatusMessage = cErr || "Failed to create database"
-                            return
-                        }
-                        root.notionDatabaseId = cData.id
-                        root.notionDatabaseInput = cData.url || cData.id
-                        var created = root.applyInspectedSchema(cData)
-                        root.notionStatusIsError = false
-                        root.notionStatusMessage = "Created \"" + created.dbTitle + "\" database with all 6 columns!"
-                            + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
-                        root.notionSetupSucceeded()
-                        // Best-effort onboarding tip right below the inline database
-                        root.notionRequest("PATCH", "/blocks/" + parentPageId + "/children", Notion.buildTipCalloutPayload(), function() {})
-                    })
+                    createDatabaseInPage(root.notionDatabaseId)
                     return
                 }
                 root.notionBusy = false
                 root.notionStatusIsError = true
                 root.notionStatusMessage = err
+                return
+            }
+            if (data && (data.archived || data.in_trash)) {
+                if (data.parent && data.parent.type === "page_id" && data.parent.page_id) {
+                    createDatabaseInPage(data.parent.page_id)
+                } else {
+                    root.notionBusy = false
+                    root.notionStatusIsError = true
+                    root.notionStatusMessage = "This database is in Notion's Trash — paste a Notion page link and click Setup Database."
+                }
                 return
             }
             var inspected = root.applyInspectedSchema(data)
