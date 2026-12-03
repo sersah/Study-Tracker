@@ -138,6 +138,7 @@ Rectangle {
             panel.w.setTagColor(panel.activeColorTarget, initialHex, false)
         }
         panel.activeColorTarget = ""
+        if (panel && panel.refocusTagMenu) panel.refocusTagMenu()
     }
 
     function syncHsvFromHex(hexStr) {
@@ -204,7 +205,7 @@ Rectangle {
                 radius: Style.space(6)
                 color: colorPaletteCard.currentColor
                 border.width: 1
-                border.color: Qt.rgba(255, 255, 255, 0.4)
+                border.color: Qt.rgba(1, 1, 1, 0.4)
             }
 
             Text {
@@ -234,6 +235,7 @@ Rectangle {
                     onClicked: {
                         if (panel.w) panel.w.saveToDisk()
                         panel.activeColorTarget = ""
+                        if (panel && panel.refocusTagMenu) panel.refocusTagMenu()
                     }
                 }
             }
@@ -397,6 +399,11 @@ Rectangle {
                     if (h.indexOf("#") !== 0 && h.length > 0) h = "#" + h
                     if (Model.hexToRgb(h)) {
                         colorPaletteCard.selectSwatch(h)
+                    }
+                }
+                onEditingFinished: {
+                    if (panel.w && panel.activeColorTarget.length > 0 && panel.activeColorTarget !== "__new__") {
+                        panel.w.saveToDisk()
                     }
                 }
                 Keys.onEscapePressed: function(event) {

@@ -67,20 +67,25 @@ assert.strictEqual(Model.sessionBlocksCount(87 * 60, 90), 0); // 87m < 90m - 2m
 assert.strictEqual(Model.sessionBlocksCount(88 * 60, 90), 1); // 88m >= 90m - 2m (2m grace)
 assert.strictEqual(Model.sessionBlocksCount(180 * 60, 90), 2); // 180m = 2x Ultradian
 
+const todayMidday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
 const consHours = Model.calculateConsistency(history, 1800, {
     goalMode: "hours",
     targetHours: 1.0,
-    weekendsEnabled: true
+    weekendsEnabled: true,
+    now: todayMidday
 });
 assert.strictEqual(consHours.goalStreak, 2); // Today (1h) + Yesterday (1h)
 assert.strictEqual(consHours.weekDays.length, 7);
+assert.strictEqual(consHours.reqTotal30, 30);
+assert.strictEqual(consHours.reqMet30, 2);
+assert.strictEqual(consHours.hitRate30, Math.round((2 / 30) * 100));
 
 const consBlocks = Model.calculateConsistency(
-    [{ id: "b1", tag: "Coding", duration: 180 * 60, timestamp: now.toISOString() }],
+    [{ id: "b1", tag: "Coding", duration: 180 * 60, timestamp: todayMidday.toISOString() }],
     88 * 60,
-    { goalMode: "blocks", targetBlocks: 3, blockPreset: "ultradian", weekendsEnabled: false }
+    { goalMode: "blocks", targetBlocks: 3, blockPreset: "ultradian", weekendsEnabled: false, now: todayMidday }
 );
-const todayIdx = (now.getDay() + 6) % 7;
+const todayIdx = (todayMidday.getDay() + 6) % 7;
 assert.strictEqual(consBlocks.weekDays[todayIdx].blocks, 3); // 2 from 180m + 1 from 88m live
 
 // Live session crossing midnight (00:30 local on Wednesday Oct 14, 2026, 90m live -> 60m Tue + 30m Wed)
@@ -419,5 +424,134 @@ assert.strictEqual(Notion.parseNotionError(0, ""), "Offline or network unreachab
 assert.ok(Notion.parseNotionError(401, '{"message":"API token is invalid."}').includes("Invalid Notion token"));
 assert.ok(Notion.parseNotionError(404, '{"message":"Could not find database"}').includes("shared it"));
 assert.ok(Notion.parseNotionError(429, "").includes("rate limit"));
+
+// 11. Regression & edge-case coverage (prototype safety, midnight boundary, schema recovery, queue caps)
+// Prototype-safe tag colors & stats (#6)
+assert.strictEqual(typeof Model.tagColor("constructor", {}), "string");
+assert.strictEqual(Model.tagColor("toString", {}).startsWith("#"), true);
+const protoStats = Model.aggregateTagStats([
+    { id: "p1", tag: "__proto__", duration: 1200, timestamp: todayMidday.toISOString() },
+    { id: "p2", tag: "constructor", duration: 1800, timestamp: todayMidday.toISOString() },
+    { id: "p3", tag: "toString", duration: 600, timestamp: todayMidday.toISOString() }
+], "all");
+assert.strictEqual(({}).totalSeconds, undefined);
+assert.strictEqual(protoStats.grandTotalSeconds, 3600);
+assert.strictEqual(protoStats.tags.length, 3);
+
+// Sessions ending right at 00:00:00.000 or 00:00:00.400 stay on previous calendar day (#7)
+const exactMid = new Date(2026, 9, 14, 0, 0, 0, 0);
+const exactMidRecs = Model.splitSessionRecords(3600, exactMid, "Math", "pomodoro");
+assert.strictEqual(exactMidRecs.length, 1);
+assert.strictEqual(Model.dateKey(new Date(exactMidRecs[0].timestamp)), "2026-10-13");
+const sliverMid = new Date(2026, 9, 14, 0, 0, 0, 400);
+const sliverMidRecs = Model.splitSessionRecords(3600, sliverMid, "Math", "pomodoro");
+assert.strictEqual(sliverMidRecs.length, 1);
+assert.strictEqual(Model.dateKey(new Date(sliverMidRecs[0].timestamp)), "2026-10-13");
+
+// Notion prototype-safe schema & seed tags (#6)
+const protoInspect = Notion.inspectDatabaseSchema(fullDb, { tag: "constructor", duration: "toString" }, null, ["constructor", "toString"]);
+assert.strictEqual(protoInspect.hasMissing, true);
+assert.strictEqual(protoInspect.missingPatch.constructor.select.options.length, 2);
+
+// Non-title renamed column recovery via propertyIds & type-mismatch protection (#19)
+const renamedTagDb = {
+    title: [{ plain_text: "Renamed Log" }],
+    properties: {
+        Subject: { id: "p_tag", type: "select" },
+        Duration: { id: "p_dur", type: "rich_text" }, // wrong type!
+        Description: { id: "title", type: "title" },
+        Confidence: { id: "p_conf", type: "select" },
+        Depth: { id: "p_dep", type: "select" },
+        Date: { id: "p_date", type: "date" }
+    }
+};
+const inspectedRenamed = Notion.inspectDatabaseSchema(renamedTagDb, null, inspectedFull);
+assert.strictEqual(inspectedRenamed.columns.tag.name, "Subject");
+assert.strictEqual(inspectedRenamed.columns.tag.typeMatches, true);
+assert.strictEqual(inspectedRenamed.columns.duration.typeMatches, false);
+assert.strictEqual(inspectedRenamed.mismatches.length, 1);
+const mismatchPayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, inspectedRenamed);
+assert.strictEqual(mismatchPayload.properties.Subject.select.name, "Math  Linear");
+assert.strictEqual(mismatchPayload.properties.Duration, undefined); // skipped due to type mismatch
+
+// schema === null fallback + toLocalIsoString / formatTimeShort (#19)
+const nullSchemaPayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, null, { tag: "Course" });
+assert.strictEqual(nullSchemaPayload.properties.Course.select.name, "Math  Linear");
+const localIso = Notion.toLocalIsoString(new Date(2026, 9, 14, 9, 5, 3));
+assert.ok(/^\d{4}-\d{2}-\d{2}T09:05:03[+-]\d{2}:\d{2}$/.test(localIso));
+assert.strictEqual(Notion.formatTimeShort(localIso), "09:05");
+assert.strictEqual(Notion.formatTimeShort("not-a-date"), "");
+
+// Captive portal / missing pageId on create rejected (#2) + queue cap & discard (#4)
+const noIdItem = Notion.createQueueItem(20 * 60, todayMidday, "Math", "pomodoro");
+const noIdRes = Notion.markSyncResult([noIdItem], noIdItem.id, { ok: true, pageId: "", wasCreate: true });
+assert.strictEqual(noIdRes[0].syncStatus, "error");
+const clearIdRes = Notion.markSyncResult([{ id: "e1", pageId: "pg_dead", syncStatus: "pending_update", annotated: true }], "e1", { ok: false, clearPageId: true, error: "Not found" });
+assert.strictEqual(clearIdRes[0].pageId, "");
+assert.strictEqual(Notion.removeItem(clearIdRes, "e1").length, 0);
+
+const bigQueue = [];
+for (let k = 0; k < 60; k++) {
+    bigQueue.push({ id: "s_" + k, syncStatus: "synced", annotated: false, pageId: "pg_" + k });
+}
+bigQueue.push({ id: "keep_err", syncStatus: "error", annotated: false, pageId: "" });
+const prunedQueue = Notion.pruneSyncedUnannotated(bigQueue, 50);
+assert.strictEqual(prunedQueue.length, 51);
+assert.strictEqual(prunedQueue[0].id, "s_0");
+assert.strictEqual(prunedQueue[50].id, "keep_err");
+
+// 12. Round-2 audit fixes (#6, #7, #8, #9, #11)
+// #9: hexToRgb rejects malformed hex strings
+assert.strictEqual(Model.hexToRgb("#ff00zz"), null);
+assert.strictEqual(Model.hexToRgb("12345g"), null);
+
+// #11: tiny sessions (< 6 min) show minutes instead of "0.0 hrs" / "0.0h"
+assert.strictEqual(Model.formatHoursDecimal(120), "2 min");
+assert.strictEqual(Model.formatHoursShort(120), "2m");
+assert.strictEqual(Model.formatHoursShort(3600), "1.0h");
+const tinyStats = Model.aggregateTagStats([{ id: "tiny1", tag: "Math", duration: 120, timestamp: todayMidday.toISOString() }], "all");
+assert.strictEqual(tinyStats.tags[0].hoursDec, "2 min");
+const tinyQual = Model.calculateSessionQuality([{ id: "tiny1", tag: "Math", duration: 120, timestamp: todayMidday.toISOString() }], "all");
+assert.strictEqual(tinyQual.tiers[2].hoursText, "2m");
+
+// #6: unmet Hours-goal day never rounds to 100% or full target hours
+const nearMissHist = [{ id: "nm1", tag: "Math", duration: 4 * 3600 - 60, timestamp: todayMidday.toISOString() }]; // 3h 59m vs 4h
+const nearMiss = Model.calculateConsistency(nearMissHist, 0, {
+    goalMode: "hours",
+    targetHours: 4.0,
+    weekendsEnabled: true,
+    now: todayMidday
+});
+assert.strictEqual(nearMiss.weekDays[todayIdx].met, false);
+assert.strictEqual(nearMiss.weekDays[todayIdx].statusText, "99%");
+assert.strictEqual(nearMiss.weekDays[todayIdx].bottomText, "3.9h");
+
+// #7: prebuilt consistency dayMap skips sessions > 373 days old & matches direct call
+const ancientDate = new Date(todayMidday.getFullYear() - 2, 0, 1, 12, 0, 0);
+const mixedHist = [
+    { id: "old1", tag: "Math", duration: 7200, timestamp: ancientDate.toISOString() },
+    { id: "cur1", tag: "Math", duration: 3600, timestamp: todayMidday.toISOString() }
+];
+const cachedDayMap = Model.buildConsistencyDayMap(mixedHist, "deepWork", todayMidday);
+assert.strictEqual(cachedDayMap[Model.dateKey(ancientDate)], undefined);
+const fromCache = Model.calculateConsistency(mixedHist, 1800, { goalMode: "hours", targetHours: 1.5, weekendsEnabled: true, now: todayMidday }, cachedDayMap);
+assert.strictEqual(fromCache.weekDays[todayIdx].met, true);
+// Ensure cachedDayMap was not mutated by liveSessionSeconds
+assert.strictEqual(cachedDayMap[Model.dateKey(todayMidday)].seconds, 3600);
+
+// #8: Notion 429 friendly message beats JSON message, and 404 covers page or database
+assert.strictEqual(Notion.parseNotionError(429, '{"message":"Rate limited"}'), "Notion rate limit reached — will retry");
+assert.ok(Notion.parseNotionError(404, '{"message":"Could not find page"}').includes("Page or database not found"));
+
+// 13. Queue items are bound to their authorized databaseId
+const itemDbA = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", "db-aaa");
+const itemDbB = Notion.createQueueItem(25 * 60, todayMidday, "Physics", "pomodoro", "db-bbb");
+const itemUnbound = Notion.createQueueItem(25 * 60, todayMidday, "Reading", "pomodoro");
+assert.strictEqual(itemDbA.databaseId, "db-aaa");
+assert.strictEqual(itemUnbound.databaseId, "");
+const mixedDbQueue = [itemUnbound, itemDbA, itemDbB];
+assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-aaa").id, itemDbA.id);
+assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-bbb").id, itemDbB.id);
+assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-ccc"), null);
 
 console.log("All Model.js and Notion.js tests passed.");

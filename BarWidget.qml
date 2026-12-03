@@ -64,8 +64,11 @@ BarWidget {
     readonly property int notionPendingSyncCount: {
         var n = 0
         var q = root.notionQueue || []
+        var dbId = root.notionDatabaseId
         for (var i = 0; i < q.length; i++) {
-            if (q[i] && (q[i].syncStatus === "pending_create" || q[i].syncStatus === "pending_update" || q[i].syncStatus === "error")) n++
+            var it = q[i]
+            if (!it || !dbId || it.databaseId !== dbId) continue
+            if (it.syncStatus === "pending_create" || it.syncStatus === "pending_update" || it.syncStatus === "error") n++
         }
         return n
     }
@@ -119,6 +122,7 @@ BarWidget {
     property bool storageReady: false
     property bool notionConfigReady: false
     property bool notionSyncPendingAgain: false
+    property var recoveredPendingSession: null
 
     Process {
         id: ensureDir
@@ -140,20 +144,22 @@ BarWidget {
         onLoaded: {
             try {
                 var content = text()
+                var needsSave = false
                 if (content && content.length > 0) {
                     var parsed = JSON.parse(content)
-                    if (parsed && Array.isArray(parsed.history)) {
+                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                        throw new Error("Root JSON value must be an object")
+                    }
+                    if (Array.isArray(parsed.history)) {
                         root.history = parsed.history
                     } else {
                         root.history = []
-                        root.storageReady = true
-                        root.saveToDisk()
+                        needsSave = true
                     }
-                    if (parsed && Array.isArray(parsed.notionQueue)) {
-                        root.notionQueue = parsed.notionQueue
+                    if (Array.isArray(parsed.notionQueue)) {
+                        root.notionQueue = Notion.pruneSyncedUnannotated(parsed.notionQueue)
                     }
-                    var hadPending = false
-                    if (parsed && parsed.pendingSession && parsed.pendingSession.duration >= 60) {
+                    if (parsed.pendingSession && parsed.pendingSession.duration >= 60) {
                         var pSess = parsed.pendingSession
                         var recDate = (parsed.lastSaved && !isNaN(new Date(parsed.lastSaved).getTime()))
                             ? new Date(parsed.lastSaved)
@@ -169,22 +175,28 @@ BarWidget {
                             restoredHistory.unshift(recs[r])
                         }
                         root.history = restoredHistory
-                        hadPending = true
+                        root.recoveredPendingSession = {
+                            duration: pSess.duration,
+                            endDate: recDate,
+                            tag: pSess.tag || "General",
+                            mode: pSess.mode || "pomodoro"
+                        }
+                        needsSave = true
                     }
-                    if (parsed && parsed.activeTag && String(parsed.activeTag).trim().length > 0) {
+                    if (parsed.activeTag && String(parsed.activeTag).trim().length > 0) {
                         root.activeTag = String(parsed.activeTag).trim()
                     }
-                    if (parsed && Array.isArray(parsed.recentTags) && parsed.recentTags.length > 0) {
+                    if (Array.isArray(parsed.recentTags) && parsed.recentTags.length > 0) {
                         root.recentTags = parsed.recentTags
                     }
-                    if (parsed && parsed.tagColors && typeof parsed.tagColors === "object") {
+                    if (parsed.tagColors && typeof parsed.tagColors === "object") {
                         root.tagColors = parsed.tagColors
                     }
                     if (parsed.pomodoroWorkDuration && Number(parsed.pomodoroWorkDuration) > 0)
                         root.pomodoroWorkDuration = Number(parsed.pomodoroWorkDuration)
                     if (parsed.pomodoroShortBreakDuration && Number(parsed.pomodoroShortBreakDuration) > 0)
                         root.pomodoroShortBreakDuration = Number(parsed.pomodoroShortBreakDuration)
-                    if (parsed.hasOwnProperty && parsed.hasOwnProperty("pomodoroLongBreakDuration") && !isNaN(Number(parsed.pomodoroLongBreakDuration)))
+                    if (Object.prototype.hasOwnProperty.call(parsed, "pomodoroLongBreakDuration") && !isNaN(Number(parsed.pomodoroLongBreakDuration)))
                         root.pomodoroLongBreakDuration = Math.max(0, Number(parsed.pomodoroLongBreakDuration))
                     if (parsed.pomodoroCyclesTarget && Number(parsed.pomodoroCyclesTarget) > 0)
                         root.pomodoroCyclesTarget = Number(parsed.pomodoroCyclesTarget)
@@ -207,11 +219,10 @@ BarWidget {
                     }
                 } else {
                     root.history = []
-                    root.storageReady = true
-                    root.saveToDisk()
+                    needsSave = true
                 }
                 root.storageReady = true
-                if (hadPending) {
+                if (needsSave) {
                     root.saveToDisk()
                 }
                 root.maybeAutoSyncNotion()
@@ -335,6 +346,9 @@ BarWidget {
             if (nextId !== root.notionDatabaseId) {
                 root.notionDatabaseId = nextId
                 root.notionSchema = null
+                if (typeof updates.enabled !== "boolean") {
+                    root.notionEnabled = false
+                }
             }
         }
         if (typeof updates.minMinutes === "number") {
@@ -421,7 +435,11 @@ BarWidget {
                 if (text.length > 0) parsed = JSON.parse(text)
             } catch (e) {}
             if (status >= 200 && status < 300) {
-                finish(true, status, parsed, "")
+                if (!parsed || typeof parsed !== "object") {
+                    finish(false, status, null, "Unexpected response from Notion (possible captive portal or proxy)")
+                } else {
+                    finish(true, status, parsed, "")
+                }
             } else {
                 finish(false, status, parsed, Notion.parseNotionError(status, text))
             }
@@ -571,21 +589,39 @@ BarWidget {
         })
     }
 
+    Timer {
+        id: notionRetryTimer
+        interval: 60000
+        repeat: true
+        running: root.storageReady
+            && root.notionConfigReady
+            && root.notionEnabled
+            && root.notionConfigured
+            && root.notionPendingSyncCount > 0
+            && !root.notionSyncInFlight
+        onTriggered: root.syncNotionQueue()
+    }
+
     function maybeAutoSyncNotion() {
         if (!root.storageReady || !root.notionConfigReady) return
+        if (root.recoveredPendingSession) {
+            var rec = root.recoveredPendingSession
+            root.recoveredPendingSession = null
+            root.enqueueNotionSession(rec.duration, rec.endDate, rec.tag, rec.mode)
+        }
         if (root.notionEnabled && root.notionConfigured && root.notionPendingSyncCount > 0) {
             root.syncNotionQueue()
         }
     }
 
-    function enqueueNotionSession(durationSeconds, endDate, tag, mode) {
+    function enqueueNotionSession(durationSeconds, endDate, tag, mode, skipSave) {
         if (!root.notionEnabled || !root.notionConfigured) return false
         if (durationSeconds < root.notionMinMinutes * 60) return false
-        var item = Notion.createQueueItem(durationSeconds, endDate, tag, mode)
+        var item = Notion.createQueueItem(durationSeconds, endDate, tag, mode, root.notionDatabaseId)
         var next = (root.notionQueue || []).slice()
         next.unshift(item)
         root.notionQueue = next
-        root.saveToDisk()
+        if (!skipSave) root.saveToDisk()
         root.syncNotionQueue()
         return true
     }
@@ -601,21 +637,49 @@ BarWidget {
         root.saveToDisk()
     }
 
+    function discardNotionSession(id) {
+        root.notionQueue = Notion.removeItem(root.notionQueue, id)
+        root.saveToDisk()
+    }
+
+    function clearFailedNotionSessions() {
+        var list = Array.isArray(root.notionQueue) ? root.notionQueue : []
+        var out = []
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && !(list[i].annotated && list[i].syncStatus === "error")) {
+                out.push(list[i])
+            }
+        }
+        root.notionQueue = out
+        root.saveToDisk()
+    }
+
     function syncNotionQueue() {
         if (!root.notionEnabled || !root.notionConfigured) return
         if (root.notionSyncInFlight) {
             root.notionSyncPendingAgain = true
             return
         }
-        var failedThisPass = {}
+        var startDbId = root.notionDatabaseId
+        var failedThisPass = Object.create(null)
+        var schemaRefreshedThisPass = false
+        function stopPass(allowFollowUp) {
+            root.notionSyncInFlight = false
+            if (allowFollowUp && root.notionSyncPendingAgain && root.notionEnabled && root.notionConfigured) {
+                root.notionSyncPendingAgain = false
+                Qt.callLater(root.syncNotionQueue)
+            } else {
+                root.notionSyncPendingAgain = false
+            }
+        }
         function step() {
-            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass)
+            if (!root.notionEnabled || !root.notionConfigured || root.notionDatabaseId !== startDbId) {
+                stopPass(false)
+                return
+            }
+            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass, startDbId)
             if (!item) {
-                root.notionSyncInFlight = false
-                if (root.notionSyncPendingAgain) {
-                    root.notionSyncPendingAgain = false
-                    Qt.callLater(root.syncNotionQueue)
-                }
+                stopPass(true)
                 return
             }
             root.notionSyncInFlight = true
@@ -624,25 +688,50 @@ BarWidget {
             var method = isCreate ? "POST" : "PATCH"
             var path = isCreate ? "/pages" : ("/pages/" + item.pageId)
             var payload = isCreate
-                ? Notion.buildCreatePagePayload(root.notionDatabaseId, item, root.notionSchema, root.notionColumnNames)
+                ? Notion.buildCreatePagePayload(startDbId, item, root.notionSchema, root.notionColumnNames)
                 : Notion.buildUpdatePagePayload(item, root.notionSchema, root.notionColumnNames)
 
             root.notionRequest(method, path, payload, function(ok, status, data, err) {
                 if (ok) {
+                    var resPageId = (data && data.id) ? data.id : (isCreate ? "" : item.pageId)
                     root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
                         ok: true,
-                        pageId: (data && data.id) ? data.id : item.pageId,
+                        pageId: resPageId,
                         wasCreate: isCreate,
                         includedAnnotation: hadAnnotation
                     })
                     root.saveToDisk()
-                } else {
-                    failedThisPass[item.id] = true
-                    root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
-                        ok: false,
-                        error: err
+                    step()
+                    return
+                }
+                if (status === 400 && !schemaRefreshedThisPass && root.notionEnabled && root.notionDatabaseId === startDbId) {
+                    schemaRefreshedThisPass = true
+                    root.notionRequest("GET", "/databases/" + startDbId, null, function(sOk, sStatus, sData, sErr) {
+                        if (sOk && sData && root.notionEnabled && root.notionDatabaseId === startDbId) {
+                            root.applyInspectedSchema(sData)
+                            step()
+                            return
+                        }
+                        failedThisPass[item.id] = true
+                        root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                            ok: false,
+                            error: err
+                        })
+                        root.saveToDisk()
+                        stopPass(false)
                     })
-                    root.saveToDisk()
+                    return
+                }
+                failedThisPass[item.id] = true
+                root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                    ok: false,
+                    clearPageId: (!isCreate && status === 404),
+                    error: err
+                })
+                root.saveToDisk()
+                if (status === 0 || status === 401 || status === 429 || (isCreate && status === 404)) {
+                    stopPass(false)
+                    return
                 }
                 step()
             })
@@ -663,11 +752,9 @@ BarWidget {
         repeat: true
         running: root.isRunning
         onTriggered: {
+            var finishedPomo = false
             if (root.isStudySession) {
                 root.sessionDuration += 1
-                if (root.sessionDuration % 60 === 0) {
-                    root.saveToDisk()
-                }
             }
 
             if (root.activeMode === "pomodoro") {
@@ -675,10 +762,15 @@ BarWidget {
                     root.remainingSeconds -= 1
                 }
                 if (root.remainingSeconds <= 0) {
+                    finishedPomo = true
                     root.handlePomodoroFinished()
                 }
             } else {
                 root.elapsedSeconds += 1
+            }
+
+            if (!finishedPomo && root.isStudySession && root.sessionDuration % 60 === 0) {
+                root.saveToDisk()
             }
         }
     }
@@ -752,7 +844,7 @@ BarWidget {
         }
     }
 
-    function saveSessionRecord() {
+    function saveSessionRecord(skipSave) {
         if (root.sessionDuration <= 0) return false
         var dur = root.sessionDuration
         var endDate = new Date()
@@ -767,8 +859,9 @@ BarWidget {
 
         root.sessionDuration = 0
 
-        root.saveToDisk()
-        return root.enqueueNotionSession(dur, endDate, tag, mode)
+        var enqueued = root.enqueueNotionSession(dur, endDate, tag, mode, true)
+        if (!skipSave) root.saveToDisk()
+        return enqueued
     }
 
     function phaseDuration(phase) {
@@ -787,10 +880,15 @@ BarWidget {
     }
 
     function resetTimer() {
+        var wasIdleInBreak = !root.isRunning
+            && root.activeMode === "pomodoro"
+            && root.pomodoroPhase !== "work"
+            && root.remainingSeconds === root.phaseDuration()
         root.isRunning = false
         root.clearFinishedAlert()
         root.flushSession()
         if (root.activeMode === "pomodoro") {
+            if (wasIdleInBreak) root.pomodoroPhase = "work"
             root.remainingSeconds = root.phaseDuration()
         } else {
             root.elapsedSeconds = 0
@@ -810,6 +908,7 @@ BarWidget {
         root.isRunning = false
         root.activeMode = mode
         if (mode === "pomodoro") {
+            root.pomodoroPhase = "work"
             root.remainingSeconds = root.phaseDuration()
         } else {
             root.elapsedSeconds = 0
@@ -865,7 +964,7 @@ BarWidget {
         if (String(root.activeTag).trim().toLowerCase() === clean.toLowerCase() && idx !== -1 && !hasColor) return
         if (String(root.activeTag).trim().toLowerCase() !== clean.toLowerCase()) {
             if (root.sessionDuration >= 60 && root.isStudySession) {
-                root.saveSessionRecord()
+                root.saveSessionRecord(true)
                 if (root.activeMode === "pomodoro") {
                     if (root.pomodoroPhase === "work") root.remainingSeconds = root.pomodoroWorkDuration
                 } else {
@@ -952,7 +1051,7 @@ BarWidget {
         // 2. If activeTag is this tag, save any running session (>=60s) and switch to first remaining tag
         if (String(root.activeTag).trim().toLowerCase() === clean.toLowerCase()) {
             if (root.sessionDuration >= 60 && root.isStudySession) {
-                root.saveSessionRecord()
+                root.saveSessionRecord(true)
                 if (root.activeMode === "pomodoro") {
                     if (root.pomodoroPhase === "work") root.remainingSeconds = root.pomodoroWorkDuration
                 } else {

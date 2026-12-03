@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
-import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -24,8 +23,8 @@ Panel {
     property real tagMenuY: 0
     property string activeColorTarget: "" // "" | "__new__" | tagName
     onActiveColorTargetChanged: {
-        if (root.activeColorTarget.length > 0 && typeof colorPaletteCard !== "undefined" && colorPaletteCard) {
-            colorPaletteCard.syncFromTarget()
+        if (root.activeColorTarget.length > 0 && typeof tagMenuOverlay !== "undefined" && tagMenuOverlay) {
+            tagMenuOverlay.syncColorPicker()
         }
     }
     property string newTagColor: ""       // "" (Auto) or custom hex for newly added tag
@@ -39,6 +38,17 @@ Panel {
     property string hoveredSubjectTag: ""
     property var hoveredCell: null
     property int heatmapYear: new Date().getFullYear()
+    property int lastOpenedYear: new Date().getFullYear()
+    property string todayKey: Model.dateKey(new Date())
+    property bool visitedTab0: false
+    property bool visitedTab1: false
+
+    onCurrentTabChanged: {
+        if (root.opened) {
+            if (root.currentTab === 0) root.visitedTab0 = true
+            else if (root.currentTab === 1) root.visitedTab1 = true
+        }
+    }
 
     // Panel dimensions: 440x590 for comfortable typography and layout
     readonly property int panelWidth: Style.space(440)
@@ -78,36 +88,58 @@ Panel {
         return ""
     }
 
-    readonly property int liveSessionMinutes: (w && w.isStudySession && root.opened)
+    readonly property int liveSessionMinutes: (w && w.isStudySession && root.opened && root.currentTab === 1)
         ? Math.floor(w.sessionDuration / 60)
         : 0
 
-    readonly property var heatmapData: w
-        ? Model.buildHeatmap(w.history, root.heatmapYear)
-        : { year: root.heatmapYear, weeks: [], todayWeekIndex: 0, totalSeconds: 0, todayHours: "0.0 hrs", streakDays: 0 }
+    readonly property var heatmapData: {
+        var _day = root.todayKey
+        if (!w || !root.opened || !root.visitedTab0) {
+            return { year: root.heatmapYear, weeks: [], todayWeekIndex: 0, totalSeconds: 0, todayHours: "0.0 hrs", streakDays: 0 }
+        }
+        return Model.buildHeatmap(w.history, root.heatmapYear)
+    }
 
-    readonly property var tagStatsData: w
-        ? Model.aggregateTagStats(w.history, root.tagStatsScope)
-        : { tags: [], grandTotalSeconds: 0, grandTotalHours: "0.0 hrs" }
+    readonly property var tagStatsData: {
+        var _day = root.todayKey
+        if (!w || !root.opened || !root.visitedTab1) {
+            return { tags: [], grandTotalSeconds: 0, grandTotalHours: "0.0 hrs" }
+        }
+        return Model.aggregateTagStats(w.history, root.tagStatsScope)
+    }
 
-    readonly property var sessionQualityData: w
-        ? Model.calculateSessionQuality(w.history, root.tagStatsScope)
-        : { totalSeconds: 0, totalCount: 0, deepRatio: 0, focusedRatio: 0, shallowRatio: 0, deepPct: 0, tiers: [] }
+    readonly property var sessionQualityData: {
+        var _day = root.todayKey
+        if (!w || !root.opened || !root.visitedTab1) {
+            return { totalSeconds: 0, totalCount: 0, deepRatio: 0, focusedRatio: 0, shallowRatio: 0, deepPct: 0, tiers: [] }
+        }
+        return Model.calculateSessionQuality(w.history, root.tagStatsScope)
+    }
 
-    readonly property var consistencyData: w
-        ? Model.calculateConsistency(w.history, root.liveSessionMinutes * 60, {
+    readonly property var consistencyDayMap: {
+        var _day = root.todayKey
+        if (!w || !root.opened || !root.visitedTab1) return null
+        return Model.buildConsistencyDayMap(w.history, w.goalBlockPreset)
+    }
+
+    readonly property var consistencyData: {
+        var _day = root.todayKey
+        if (!w || !root.opened || !root.visitedTab1) {
+            return {
+                goalMode: "hours", targetHours: 4.0, targetBlocks: 2, blockPreset: "deepWork", blockMinutes: 50,
+                weekendsEnabled: false, badgeText: "🎯 4h",
+                weekDays: [], weekMetCount: 0, weekRequiredCount: 5,
+                goalStreak: 0, hitRate30: 0, reqMet30: 0, reqTotal30: 22
+            }
+        }
+        return Model.calculateConsistency(w.history, root.liveSessionMinutes * 60, {
             goalMode: w.goalMode,
             targetHours: w.goalTargetHours,
             targetBlocks: w.goalTargetBlocks,
             blockPreset: w.goalBlockPreset,
             weekendsEnabled: w.goalWeekendsEnabled
-        })
-        : {
-            goalMode: "hours", targetHours: 4.0, targetBlocks: 2, blockPreset: "deepWork", blockMinutes: 50,
-            weekendsEnabled: false, badgeText: "🎯 4h",
-            weekDays: [], weekMetCount: 0, weekRequiredCount: 5,
-            goalStreak: 0, hitRate30: 0, reqMet30: 0, reqTotal30: 22
-        }
+        }, root.consistencyDayMap)
+    }
 
     function colorForTag(name) {
         if (!name) return Commons.Color.accent
@@ -139,8 +171,28 @@ Panel {
 
     onOpenedChanged: {
         if (root.opened) {
+            var now = new Date()
+            var curYear = now.getFullYear()
+            if (curYear !== root.lastOpenedYear) {
+                if (root.heatmapYear === root.lastOpenedYear) root.heatmapYear = curYear
+                root.lastOpenedYear = curYear
+            }
+            var curKey = Model.dateKey(now)
+            if (curKey !== root.todayKey) root.todayKey = curKey
+            if (root.currentTab === 0) root.visitedTab0 = true
+            else if (root.currentTab === 1) root.visitedTab1 = true
             Qt.callLater(root.scrollToCurrent)
             if (root.w) root.w.syncNotionQueue()
+        } else {
+            if (root.w && root.activeColorTarget.length > 0 && root.activeColorTarget !== "__new__") {
+                root.w.saveToDisk()
+            }
+            root.tagMenuOpen = false
+            root.activeColorTarget = ""
+            root.newTagColor = ""
+            root.hoveredCell = null
+            root.hoveredSubjectTag = ""
+            if (typeof tagMenuOverlay !== "undefined" && tagMenuOverlay) tagMenuOverlay.clearInput()
         }
     }
 
@@ -151,6 +203,20 @@ Panel {
     function close() {
         root.tagMenuOpen = false
         root.controller.hide()
+    }
+
+    function refocusKeyCatcher() {
+        Qt.callLater(function() {
+            if (root.opened && !root.tagMenuOpen) keyCatcher.forceActiveFocus()
+        })
+    }
+
+    function refocusTagMenu() {
+        Qt.callLater(function() {
+            if (root.opened && root.tagMenuOpen && typeof tagMenuOverlay !== "undefined" && tagMenuOverlay) {
+                tagMenuOverlay.focusInput()
+            }
+        })
     }
 
     function switchPanel(direction) {
@@ -165,6 +231,7 @@ Panel {
         root.hoveredSubjectTag = ""
         root.currentTab = i
         if (i === 0) Qt.callLater(root.scrollToCurrent)
+        root.refocusKeyCatcher()
     }
 
     function openTagMenu() {
@@ -174,120 +241,55 @@ Panel {
             return
         }
         var p = tagPill.mapToItem(keyCatcher, 0, 0)
-        var menuW = tagMenu.width
+        var menuW = tagMenuOverlay.menuWidth
         root.tagMenuX = Math.max(Style.space(8), Math.min(keyCatcher.width - menuW - Style.space(8), p.x + tagPill.width / 2 - menuW / 2))
-        root.tagMenuY = p.y + tagPill.height + Style.space(6)
+        root.tagMenuY = Math.max(Style.space(8), Math.min(keyCatcher.height - Style.space(220), p.y + tagPill.height + Style.space(6)))
         root.tagMenuOpen = true
         root.activeColorTarget = ""
         root.newTagColor = ""
-        Qt.callLater(function() { tagInput.forceActiveFocus() })
+        Qt.callLater(function() { tagMenuOverlay.focusInput() })
     }
 
     function closeTagMenu() {
         if (!root.tagMenuOpen) return
+        if (root.w && root.activeColorTarget.length > 0 && root.activeColorTarget !== "__new__") {
+            root.w.saveToDisk()
+        }
         root.activeColorTarget = ""
         root.newTagColor = ""
-        tagInput.text = ""
+        tagMenuOverlay.clearInput()
         Qt.callLater(function() {
             root.tagMenuOpen = false
             keyCatcher.forceActiveFocus()
         })
     }
 
-    function submitNewTag() {
-        var t = tagInput.text.trim()
-        if (w && t.length > 0) w.addTag(t, root.newTagColor)
-        root.closeTagMenu()
-    }
-
     function openColorPaletteForTag(tagName, item) {
         if (root.activeColorTarget === tagName) {
             root.activeColorTarget = ""
+            root.refocusTagMenu()
             return
         }
         root.activeColorTarget = tagName
 
+        var palH = tagMenuOverlay.getPaletteHeight()
+        var topLimit = Style.space(8)
+        var maxYInMenu = Math.max(topLimit, keyCatcher.height - root.tagMenuY - palH - Style.space(16))
+
         if (tagName === "__new__") {
-            root.paletteTargetY = Style.space(42)
-        } else if (item && typeof tagMenu !== "undefined" && tagMenu) {
-            var pos = item.mapToItem(tagMenu, 0, 0)
+            root.paletteTargetY = Math.min(Style.space(42), maxYInMenu)
+        } else if (item) {
+            var pos = tagMenuOverlay.mapToMenu(item)
             var itemY = pos.y
             var itemH = item.height
-            var palH = (typeof colorPaletteCard !== "undefined" && colorPaletteCard && colorPaletteCard.implicitHeight > 0)
-                ? colorPaletteCard.implicitHeight : Style.space(200)
-
-            // Dynamically position palette above or below item
-            var topLimit = Style.space(42)
-            if (itemY - palH - Style.space(4) >= topLimit) {
-                root.paletteTargetY = itemY - palH - Style.space(4)
+            var belowY = itemY + itemH + Style.space(4)
+            var aboveY = itemY - palH - Style.space(4)
+            if (belowY <= maxYInMenu) {
+                root.paletteTargetY = belowY
+            } else if (aboveY >= topLimit) {
+                root.paletteTargetY = aboveY
             } else {
-                root.paletteTargetY = itemY + itemH + Style.space(4)
-            }
-        }
-    }
-
-    // =========================================================================
-    // Wiederverwendbare Bausteine
-    // =========================================================================
-
-    // Segment-Umschalter mit gleich breiten Segmenten (läuft nie über)
-    component Segmented: Rectangle {
-        id: seg
-        property var options: []        // [{ value, label, icon? }]
-        property string value: ""
-        property color fg: Commons.Color.foreground
-        property real fontSize: Style.font.bodySmall
-        signal picked(string value)
-
-        implicitHeight: Style.space(30)
-        radius: Style.space(8)
-        color: Qt.rgba(fg.r, fg.g, fg.b, 0.06)
-
-        Row {
-            anchors.fill: parent
-            anchors.margins: Style.space(2)
-
-            Repeater {
-                model: seg.options
-
-                Rectangle {
-                    readonly property bool sel: modelData.value === seg.value
-                    width: (seg.width - Style.space(4)) / Math.max(1, seg.options.length)
-                    height: parent.height
-                    radius: Style.space(6)
-                    color: sel
-                        ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
-                        : (segMouse.containsMouse ? Qt.rgba(seg.fg.r, seg.fg.g, seg.fg.b, 0.06) : "transparent")
-                    border.width: sel ? 1 : 0
-                    border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55)
-
-                    Behavior on color { ColorAnimation { duration: 120 } }
-
-                    Text {
-                        anchors.centerIn: parent
-                        width: parent.width - Style.space(8)
-                        horizontalAlignment: Text.AlignHCenter
-                        elide: Text.ElideRight
-                        text: (modelData.icon ? modelData.icon + "  " : "") + modelData.label
-                        font.family: Style.font.family
-                        font.pixelSize: seg.fontSize
-                        font.bold: parent.sel
-                        color: parent.sel ? Commons.Color.accent : Qt.darker(seg.fg, 1.35)
-                    }
-
-                    MouseArea {
-                        id: segMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: seg.picked(modelData.value)
-                    }
-
-                    PanelToolTip {
-                        visible: segMouse.containsMouse && Boolean(modelData.tip && modelData.tip.length > 0)
-                        text: modelData.tip || ""
-                    }
-                }
+                root.paletteTargetY = Math.max(topLimit, Math.min(belowY, maxYInMenu))
             }
         }
     }
@@ -302,87 +304,6 @@ Panel {
         font.bold: true
         font.letterSpacing: 0.6
         color: Qt.darker(fg, 1.5)
-    }
-
-    component ValueStepper: Row {
-        id: vStepper
-        property string displayText: ""
-        property real buttonSize: Style.space(26)
-        property real valueWidth: Style.space(58)
-        signal decremented()
-        signal incremented()
-
-        spacing: Style.space(4)
-
-        Rectangle {
-            width: vStepper.buttonSize
-            height: vStepper.buttonSize
-            radius: Style.space(5)
-            color: stepMinusMouse.containsMouse ? root.surfaceHover : root.surface
-            border.width: 1
-            border.color: root.hairline
-
-            Text {
-                anchors.centerIn: parent
-                text: "−"
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                font.bold: true
-                color: root.fg
-            }
-
-            MouseArea {
-                id: stepMinusMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: vStepper.decremented()
-            }
-        }
-
-        Rectangle {
-            width: vStepper.valueWidth
-            height: vStepper.buttonSize
-            radius: Style.space(5)
-            color: root.surface
-            border.width: 1
-            border.color: root.hairline
-
-            Text {
-                anchors.centerIn: parent
-                text: vStepper.displayText
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                font.bold: true
-                color: Commons.Color.accent
-            }
-        }
-
-        Rectangle {
-            width: vStepper.buttonSize
-            height: vStepper.buttonSize
-            radius: Style.space(5)
-            color: stepPlusMouse.containsMouse ? root.surfaceHover : root.surface
-            border.width: 1
-            border.color: root.hairline
-
-            Text {
-                anchors.centerIn: parent
-                text: "+"
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                font.bold: true
-                color: root.fg
-            }
-
-            MouseArea {
-                id: stepPlusMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: vStepper.incremented()
-            }
-        }
     }
 
     // =========================================================================
@@ -402,8 +323,7 @@ Panel {
             id: keyCatcher
             anchors.fill: parent
             blocked: root.tagMenuOpen
-                || (typeof tagInput !== "undefined" && tagInput && tagInput.activeFocus)
-                || (typeof colorPaletteCard !== "undefined" && colorPaletteCard && colorPaletteCard.hexFocused)
+                || (typeof tagMenuOverlay !== "undefined" && tagMenuOverlay && tagMenuOverlay.inputFocused)
                 || (typeof notionTab !== "undefined" && notionTab && notionTab.inputFocused)
 
             onCloseRequested: root.close()
@@ -746,7 +666,10 @@ Panel {
                                             height: parent.height
                                             radius: height / 2
                                             color: Commons.Color.accent
-                                            Behavior on width { NumberAnimation { duration: 300 } }
+                                            Behavior on width {
+                                                enabled: root.opened && root.currentTab === 0
+                                                NumberAnimation { duration: 300 }
+                                            }
                                         }
                                     }
 
@@ -929,6 +852,10 @@ Panel {
                                                     }
 
                                                     ValueStepper {
+                                                        fg: root.fg
+                                                        surface: root.surface
+                                                        surfaceHover: root.surfaceHover
+                                                        hairline: root.hairline
                                                         displayText: Math.round(stepperRow.currentSec / 60) + " min"
                                                         buttonSize: Style.space(26)
                                                         valueWidth: Style.space(58)
@@ -1133,6 +1060,8 @@ Panel {
                                                 root.running
                                                 || root.w.sessionDuration > 0
                                                 || (root.isPomodoro && root.w.remainingSeconds !== root.phaseTotal)
+                                                || (root.isPomodoro && root.w.pomodoroPhase !== "work")
+                                                || root.w.showingFinishedAlert
                                                 || (!root.isPomodoro && root.w.elapsedSeconds > 0)
                                             )
                                             Layout.preferredWidth: Style.space(36)
@@ -1218,6 +1147,7 @@ Panel {
                                                 MouseArea {
                                                     id: scrollLeftMouse
                                                     anchors.fill: parent
+                                                    hoverEnabled: true
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: {
                                                         if (heatmapFlick) {
@@ -1253,6 +1183,7 @@ Panel {
                                                 MouseArea {
                                                     id: scrollRightMouse
                                                     anchors.fill: parent
+                                                    hoverEnabled: true
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: {
                                                         if (heatmapFlick) {
@@ -1290,6 +1221,7 @@ Panel {
                                                 MouseArea {
                                                     id: todayMouse
                                                     anchors.fill: parent
+                                                    hoverEnabled: true
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: {
                                                         if (root.heatmapYear !== new Date().getFullYear()) {
@@ -1413,51 +1345,102 @@ Panel {
                                                     }
                                                 }
 
-                                                // Wochenspalten
-                                                Row {
-                                                    spacing: Style.space(3)
+                                                // Wochenspalten (single Canvas + single MouseArea instead of ~901 QML items)
+                                                Canvas {
+                                                    id: heatmapGridCanvas
+                                                    readonly property var weeks: root.heatmapData.weeks || []
+                                                    readonly property real cellSize: Style.space(11)
+                                                    readonly property real cellGap: Style.space(3)
+                                                    readonly property real stride: cellSize + cellGap
+                                                    readonly property color accentCol: Commons.Color.accent
+                                                    readonly property color fgCol: root.fg
+                                                    readonly property var hovCell: root.hoveredCell
 
-                                                    Repeater {
-                                                        model: root.heatmapData.weeks
+                                                    width: Math.max(cellSize, weeks.length * stride - cellGap)
+                                                    height: 7 * stride - cellGap
+                                                    antialiasing: false
 
-                                                        Column {
-                                                            spacing: Style.space(3)
+                                                    onWeeksChanged: requestPaint()
+                                                    onHovCellChanged: requestPaint()
+                                                    onAccentColChanged: requestPaint()
+                                                    onFgColChanged: requestPaint()
+                                                    onWidthChanged: requestPaint()
+                                                    onHeightChanged: requestPaint()
 
-                                                            Repeater {
-                                                                model: modelData
+                                                    onPaint: {
+                                                        var ctx = getContext("2d")
+                                                        ctx.clearRect(0, 0, width, height)
+                                                        var wks = weeks
+                                                        if (!wks || wks.length === 0) return
 
-                                                                Rectangle {
-                                                                    width: Style.space(11)
-                                                                    height: Style.space(11)
-                                                                    radius: Style.space(2)
-                                                                    color: {
-                                                                        if (modelData.isOutsideYear) return "transparent"
-                                                                        if (modelData.level === 4) return Commons.Color.accent
-                                                                        if (modelData.level === 3) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.75)
-                                                                        if (modelData.level === 2) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.50)
-                                                                        if (modelData.level === 1) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
-                                                                        if (modelData.isFuture) return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
-                                                                        return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
-                                                                    }
-                                                                    border.width: (modelData.isToday || cellMouse.containsMouse) ? 1 : 0
-                                                                    border.color: cellMouse.containsMouse ? root.fg : Commons.Color.accent
+                                                        var sz = cellSize
+                                                        var st = stride
+                                                        var r = Style.space(2)
+                                                        var ac = accentCol
+                                                        var fg = fgCol
+                                                        var hov = hovCell
 
-                                                                    MouseArea {
-                                                                        id: cellMouse
-                                                                        anchors.fill: parent
-                                                                        hoverEnabled: !modelData.isOutsideYear
-                                                                        onEntered: root.hoveredCell = modelData
-                                                                        onExited: if (root.hoveredCell === modelData) root.hoveredCell = null
+                                                        function drawRoundedRect(x, y, w, h, rad) {
+                                                            ctx.beginPath()
+                                                            ctx.moveTo(x + rad, y)
+                                                            ctx.lineTo(x + w - rad, y)
+                                                            ctx.quadraticCurveTo(x + w, y, x + w, y + rad)
+                                                            ctx.lineTo(x + w, y + h - rad)
+                                                            ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h)
+                                                            ctx.lineTo(x + rad, y + h)
+                                                            ctx.quadraticCurveTo(x, y + h, x, y + h - rad)
+                                                            ctx.lineTo(x, y + rad)
+                                                            ctx.quadraticCurveTo(x, y, x + rad, y)
+                                                            ctx.closePath()
+                                                        }
 
-                                                                        PanelToolTip {
-                                                                            visible: cellMouse.containsMouse && !modelData.isOutsideYear
-                                                                            delay: 150
-                                                                            text: (modelData.isToday ? (modelData.dateStr + " (Today)") : modelData.dateStr) + " · " + (modelData.totalSeconds > 0 ? modelData.focusTimeStr : "No study time")
-                                                                        }
-                                                                    }
+                                                        for (var wi = 0; wi < wks.length; wi++) {
+                                                            var col = wks[wi]
+                                                            if (!col) continue
+                                                            var x = wi * st
+                                                            for (var di = 0; di < col.length; di++) {
+                                                                var cell = col[di]
+                                                                if (!cell || cell.isOutsideYear) continue
+                                                                var y = di * st
+                                                                if (cell.level === 4) ctx.fillStyle = ac
+                                                                else if (cell.level === 3) ctx.fillStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.75)
+                                                                else if (cell.level === 2) ctx.fillStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.50)
+                                                                else if (cell.level === 1) ctx.fillStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.25)
+                                                                else if (cell.isFuture) ctx.fillStyle = Qt.rgba(fg.r, fg.g, fg.b, 0.04)
+                                                                else ctx.fillStyle = Qt.rgba(fg.r, fg.g, fg.b, 0.08)
+
+                                                                drawRoundedRect(x, y, sz, sz, r)
+                                                                ctx.fill()
+
+                                                                var isHov = (hov === cell)
+                                                                if (cell.isToday || isHov) {
+                                                                    ctx.lineWidth = 1
+                                                                    ctx.strokeStyle = isHov ? fg : ac
+                                                                    drawRoundedRect(x + 0.5, y + 0.5, sz - 1, sz - 1, r)
+                                                                    ctx.stroke()
                                                                 }
                                                             }
                                                         }
+                                                    }
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        onPositionChanged: function(mouse) {
+                                                            var st = heatmapGridCanvas.stride
+                                                            var sz = heatmapGridCanvas.cellSize
+                                                            var wi = Math.floor(mouse.x / st)
+                                                            var di = Math.floor(mouse.y / st)
+                                                            var wks = heatmapGridCanvas.weeks
+                                                            if (wi >= 0 && wi < wks.length && di >= 0 && di < 7
+                                                                && (mouse.x - wi * st) <= sz && (mouse.y - di * st) <= sz) {
+                                                                var cell = wks[wi][di]
+                                                                root.hoveredCell = (cell && !cell.isOutsideYear) ? cell : null
+                                                            } else {
+                                                                root.hoveredCell = null
+                                                            }
+                                                        }
+                                                        onExited: root.hoveredCell = null
                                                     }
                                                 }
                                             }
@@ -1527,930 +1510,9 @@ Panel {
                     // =========================================================
                     // TAB 2: STATISTICS (Consistency, Subject Hours & Session Depth)
                     // =========================================================
-                    ColumnLayout {
-                        spacing: Style.space(8)
-
-                        // =====================================================
-                        // 1. Consistency Tracker Card (Always Current Week)
-                        // =====================================================
-                        Rectangle {
-                            id: consistencyCard
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: consistencyCol.implicitHeight + Style.space(22)
-                            Behavior on Layout.preferredHeight { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                            radius: Style.space(12)
-                            color: root.surface
-                            border.width: 1
-                            border.color: root.hairline
-
-                            readonly property var cData: root.consistencyData
-                            readonly property bool isBlocks: cData.goalMode === "blocks"
-
-                            ColumnLayout {
-                                id: consistencyCol
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: Style.space(11)
-                                spacing: Style.space(8)
-
-                                // 1. Header: CONSISTENCY TRACKER + [ 🎯 4h ] [ ⚙️ ]
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: Style.space(6)
-
-                                    SectionLabel {
-                                        Layout.fillWidth: true
-                                        fg: root.fg
-                                        text: "CONSISTENCY TRACKER"
-                                    }
-
-                                    // Goal summary pill [ 🎯 4h ] (click toggles settings drawer)
-                                    Rectangle {
-                                        height: Style.space(24)
-                                        implicitWidth: goalBadgeText.implicitWidth + Style.space(16)
-                                        radius: Style.space(6)
-                                        color: badgeMouse.containsMouse ? root.surfaceHover : root.surface
-                                        border.width: 1
-                                        border.color: root.consistencySettingsOpen ? Commons.Color.accent : root.hairline
-
-                                        Text {
-                                            id: goalBadgeText
-                                            anchors.centerIn: parent
-                                            text: consistencyCard.cData.badgeText
-                                            font.family: Style.font.family
-                                            font.pixelSize: Style.font.caption
-                                            font.bold: true
-                                            color: root.fg
-                                        }
-
-                                        MouseArea {
-                                            id: badgeMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: root.consistencySettingsOpen = !root.consistencySettingsOpen
-                                        }
-
-                                        PanelToolTip {
-                                            visible: badgeMouse.containsMouse
-                                            text: "Click to configure daily goal & weekend rest days"
-                                        }
-                                    }
-
-                                    // Gear button [ ⚙️ ]
-                                    Rectangle {
-                                        Layout.preferredWidth: Style.space(24)
-                                        Layout.preferredHeight: Style.space(24)
-                                        radius: Style.space(6)
-                                        color: root.consistencySettingsOpen
-                                            ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
-                                            : (consGearMouse.containsMouse ? root.surfaceHover : root.surface)
-                                        border.width: 1
-                                        border.color: root.consistencySettingsOpen ? Commons.Color.accent : root.hairline
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "󰒓"
-                                            font.family: Style.font.family
-                                            font.pixelSize: Style.font.bodySmall
-                                            color: root.consistencySettingsOpen ? Commons.Color.accent : root.fg
-                                        }
-
-                                        MouseArea {
-                                            id: consGearMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: root.consistencySettingsOpen = !root.consistencySettingsOpen
-                                        }
-
-                                        PanelToolTip {
-                                            visible: consGearMouse.containsMouse
-                                            text: "Consistency Goal Settings"
-                                        }
-                                    }
-                                }
-
-                                // Collapsible Goal Settings Drawer (when ⚙️ is clicked)
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    visible: root.consistencySettingsOpen
-                                    implicitHeight: consSettingsCol.implicitHeight + Style.space(14)
-                                    radius: Style.space(8)
-                                    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
-                                    border.width: 1
-                                    border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35)
-
-                                    ColumnLayout {
-                                        id: consSettingsCol
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.top: parent.top
-                                        anchors.margins: Style.space(7)
-                                        spacing: Style.space(6)
-
-                                        // Row A: Mode [ Hours | Blocks ] + Checkbox [✓] Weekends
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: Style.space(10)
-
-                                            Segmented {
-                                                Layout.fillWidth: true
-                                                Layout.preferredHeight: Style.space(24)
-                                                fg: root.fg
-                                                value: consistencyCard.cData.goalMode
-                                                options: [
-                                                    { value: "hours", label: "Hours" },
-                                                    { value: "blocks", label: "Blocks" }
-                                                ]
-                                                onPicked: function(v) {
-                                                    if (root.w) root.w.setConsistencyConfig({ goalMode: v })
-                                                }
-                                            }
-
-                                            // Checkbox: [✓] Weekends
-                                            Rectangle {
-                                                height: Style.space(24)
-                                                implicitWidth: wkndChkRow.implicitWidth + Style.space(14)
-                                                radius: Style.space(6)
-                                                color: wkndChkMouse.containsMouse ? root.surfaceHover : "transparent"
-
-                                                Row {
-                                                    id: wkndChkRow
-                                                    anchors.centerIn: parent
-                                                    spacing: Style.space(6)
-
-                                                    Rectangle {
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        width: Style.space(15)
-                                                        height: Style.space(15)
-                                                        radius: Style.space(4)
-                                                        color: consistencyCard.cData.weekendsEnabled
-                                                            ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-                                                            : root.surface
-                                                        border.width: 1
-                                                        border.color: consistencyCard.cData.weekendsEnabled ? Commons.Color.accent : root.dim
-
-                                                        Text {
-                                                            anchors.centerIn: parent
-                                                            visible: consistencyCard.cData.weekendsEnabled
-                                                            text: "✓"
-                                                            font.family: Style.font.family
-                                                            font.pixelSize: Style.font.caption * 0.9
-                                                            font.bold: true
-                                                            color: Commons.Color.accent
-                                                        }
-                                                    }
-
-                                                    Text {
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        text: "Weekends"
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.caption
-                                                        font.bold: true
-                                                        color: consistencyCard.cData.weekendsEnabled ? root.fg : root.dim
-                                                    }
-                                                }
-
-                                                MouseArea {
-                                                    id: wkndChkMouse
-                                                    anchors.fill: parent
-                                                    hoverEnabled: true
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: {
-                                                        if (root.w) root.w.setConsistencyConfig({ goalWeekendsEnabled: !consistencyCard.cData.weekendsEnabled })
-                                                    }
-                                                }
-
-                                                PanelToolTip {
-                                                    visible: wkndChkMouse.containsMouse
-                                                    text: consistencyCard.cData.weekendsEnabled
-                                                        ? "Weekends enabled (Mon–Sun required)"
-                                                        : "Weekends off (Sat & Sun are Rest Days)"
-                                                }
-                                            }
-                                        }
-
-                                        // Row B: Hours -> "Daily Goal" + Stepper | Blocks -> Segmented [Ultradian 90m | Deep Work 50m] + Stepper
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: Style.space(8)
-
-                                            Text {
-                                                visible: !consistencyCard.isBlocks
-                                                Layout.fillWidth: true
-                                                text: "Daily Goal"
-                                                font.family: Style.font.family
-                                                font.pixelSize: Style.font.caption
-                                                font.bold: true
-                                                color: root.dim
-                                            }
-
-                                            Segmented {
-                                                visible: consistencyCard.isBlocks
-                                                Layout.fillWidth: true
-                                                Layout.preferredHeight: Style.space(24)
-                                                fg: root.fg
-                                                value: consistencyCard.cData.blockPreset
-                                                options: [
-                                                    { value: "ultradian", label: "Ultradian 90m", tip: "Ultradian Block (90m, 2m grace)" },
-                                                    { value: "deepWork", label: "Deep Work 50m", tip: "Deep Work Block (50m, 2m grace)" }
-                                                ]
-                                                onPicked: function(v) {
-                                                    if (root.w) root.w.setConsistencyConfig({ goalBlockPreset: v })
-                                                }
-                                            }
-
-                                            ValueStepper {
-                                                displayText: consistencyCard.isBlocks
-                                                    ? (consistencyCard.cData.targetBlocks + "x")
-                                                    : (consistencyCard.cData.targetHours.toFixed(1) + "h")
-                                                buttonSize: Style.space(24)
-                                                valueWidth: Style.space(consistencyCard.isBlocks ? 40 : 54)
-                                                onDecremented: {
-                                                    if (!root.w) return
-                                                    if (consistencyCard.isBlocks) {
-                                                        root.w.setConsistencyConfig({ goalTargetBlocks: consistencyCard.cData.targetBlocks - 1 })
-                                                    } else {
-                                                        root.w.setConsistencyConfig({ goalTargetHours: consistencyCard.cData.targetHours - 0.5 })
-                                                    }
-                                                }
-                                                onIncremented: {
-                                                    if (!root.w) return
-                                                    if (consistencyCard.isBlocks) {
-                                                        root.w.setConsistencyConfig({ goalTargetBlocks: consistencyCard.cData.targetBlocks + 1 })
-                                                    } else {
-                                                        root.w.setConsistencyConfig({ goalTargetHours: consistencyCard.cData.targetHours + 0.5 })
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 2. THIS WEEK + 4 / 5 Days ✓ + 7 Day Tiles
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: Style.space(5)
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-
-                                        Text {
-                                            text: "THIS WEEK"
-                                            font.family: Style.font.family
-                                            font.pixelSize: Style.font.caption
-                                            font.bold: true
-                                            font.letterSpacing: 0.4
-                                            color: root.dim
-                                        }
-
-                                        Item { Layout.fillWidth: true }
-
-                                        Text {
-                                            text: consistencyCard.cData.weekMetCount + " / " + consistencyCard.cData.weekRequiredCount + " Days ✓"
-                                            font.family: Style.font.family
-                                            font.pixelSize: Style.font.caption
-                                            font.bold: true
-                                            color: consistencyCard.cData.weekMetCount >= consistencyCard.cData.weekRequiredCount ? Commons.Color.accent : root.fg
-                                        }
-                                    }
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: Style.space(5)
-
-                                        Repeater {
-                                            model: consistencyCard.cData.weekDays
-
-                                            Rectangle {
-                                                id: dayTile
-                                                Layout.fillWidth: true
-                                                Layout.preferredWidth: 1
-                                                Layout.preferredHeight: Style.space(54)
-                                                radius: Style.space(7)
-                                                color: {
-                                                    if (modelData.met) return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-                                                    if (modelData.isRestDay) return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.02)
-                                                    return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
-                                                }
-                                                border.width: modelData.isToday ? 2 : (modelData.met ? 1.5 : 0)
-                                                border.color: modelData.met
-                                                    ? Commons.Color.accent
-                                                    : (modelData.isToday ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.85) : "transparent")
-
-                                                // Dashed border for Rest Days (┌ ─ ─ ┐)
-                                                Canvas {
-                                                    anchors.fill: parent
-                                                    visible: modelData.isRestDay && !modelData.isToday && !modelData.met
-                                                    onWidthChanged: requestPaint()
-                                                    onHeightChanged: requestPaint()
-                                                    onPaint: {
-                                                        var ctx = getContext("2d")
-                                                        ctx.clearRect(0, 0, width, height)
-                                                        ctx.strokeStyle = Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.22)
-                                                        ctx.lineWidth = 1
-                                                        if (ctx.setLineDash) ctx.setLineDash([4, 3])
-                                                        var r = Style.space(7)
-                                                        var x = 0.5, y = 0.5, w = width - 1, h = height - 1
-                                                        ctx.beginPath()
-                                                        ctx.moveTo(x + r, y)
-                                                        ctx.lineTo(x + w - r, y)
-                                                        ctx.quadraticCurveTo(x + w, y, x + w, y + r)
-                                                        ctx.lineTo(x + w, y + h - r)
-                                                        ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h)
-                                                        ctx.lineTo(x + r, y + h)
-                                                        ctx.quadraticCurveTo(x, y + h, x, y + h - r)
-                                                        ctx.lineTo(x, y + r)
-                                                        ctx.quadraticCurveTo(x, y, x + r, y)
-                                                        ctx.closePath()
-                                                        ctx.stroke()
-                                                    }
-                                                }
-
-                                                Column {
-                                                    anchors.centerIn: parent
-                                                    spacing: Style.space(1)
-
-                                                    // Line 1: Day Name (Mon, Tue, Wed...)
-                                                    Text {
-                                                        anchors.horizontalCenter: parent.horizontalCenter
-                                                        text: modelData.label
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.caption * 0.92
-                                                        font.bold: modelData.isToday || modelData.met
-                                                        color: modelData.met
-                                                            ? Commons.Color.accent
-                                                            : (modelData.isToday ? root.fg : (modelData.isRestDay ? root.faint : root.dim))
-                                                    }
-
-                                                    // Line 2: Status (✓, 69%, —, Rest)
-                                                    Text {
-                                                        anchors.horizontalCenter: parent.horizontalCenter
-                                                        text: modelData.statusText
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.caption
-                                                        font.bold: modelData.met || modelData.isToday
-                                                        color: modelData.met
-                                                            ? Commons.Color.accent
-                                                            : (modelData.isToday ? root.fg : (modelData.isRestDay ? root.faint : root.dim))
-                                                    }
-
-                                                    // Line 3: Hours or Blocks (4.2h, 0.0h, 2/2) — hidden on Rest Days
-                                                    Text {
-                                                        visible: !modelData.isRestDay
-                                                        anchors.horizontalCenter: parent.horizontalCenter
-                                                        text: modelData.bottomText
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.caption * 0.88
-                                                        font.bold: modelData.met
-                                                        color: modelData.met ? Commons.Color.accent : (modelData.isToday ? root.dim : root.faint)
-                                                    }
-                                                }
-
-                                                MouseArea {
-                                                    id: wkTileMouse
-                                                    anchors.fill: parent
-                                                    hoverEnabled: true
-                                                }
-
-                                                PanelToolTip {
-                                                    visible: wkTileMouse.containsMouse
-                                                    text: modelData.dateStr + " · " + Model.formatDurationHuman(modelData.seconds)
-                                                        + (consistencyCard.isBlocks ? (" (" + modelData.blocks + " Blocks)") : "")
-                                                        + (modelData.isRestDay ? " · Rest Day" : "")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 3. Footer Line: 🔥 Goal Streak: 6 Days        📊 30d Hit Rate: 82% (18/22)
-                                RowLayout {
-                                    Layout.fillWidth: true
-
-                                    Text {
-                                        text: "🔥 Goal Streak: " + consistencyCard.cData.goalStreak
-                                            + (consistencyCard.cData.goalStreak === 1 ? " Day" : " Days")
-                                        font.family: Style.font.family
-                                        font.pixelSize: Style.font.caption
-                                        font.bold: true
-                                        color: consistencyCard.cData.goalStreak > 0 ? root.fg : root.dim
-                                    }
-
-                                    Item { Layout.fillWidth: true }
-
-                                    Text {
-                                        text: "📊 30d Hit Rate: " + consistencyCard.cData.hitRate30 + "% (" + consistencyCard.cData.reqMet30 + "/" + consistencyCard.cData.reqTotal30 + ")"
-                                        font.family: Style.font.family
-                                        font.pixelSize: Style.font.caption
-                                        font.bold: true
-                                        color: consistencyCard.cData.hitRate30 >= 80 ? Commons.Color.accent : root.fg
-                                    }
-                                }
-                            }
-                        }
-
-                        // =====================================================
-                        // Central Analytics Filter Bar: ANALYTICS + [ Today | Week | Month | Total ]
-                        // =====================================================
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Layout.topMargin: Style.space(2)
-                            spacing: Style.space(8)
-
-                            SectionLabel {
-                                Layout.fillWidth: true
-                                fg: root.fg
-                                text: "ANALYTICS"
-                            }
-
-                            Segmented {
-                                Layout.preferredWidth: Style.space(236)
-                                Layout.preferredHeight: Style.space(26)
-                                fg: root.fg
-                                value: root.tagStatsScope
-                                options: [
-                                    { value: "today", label: "Today" },
-                                    { value: "week", label: "Week" },
-                                    { value: "month", label: "Month" },
-                                    { value: "all", label: "Total" }
-                                ]
-                                onPicked: function(v) {
-                                    root.hoveredSubjectTag = ""
-                                    root.tagStatsScope = v
-                                }
-                            }
-                        }
-
-                        // =====================================================
-                        // 2. Hours by Subject Card (Side-by-Side Donut & Subject List)
-                        // =====================================================
-                        Rectangle {
-                            id: subjectStatsArea
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            radius: Style.space(12)
-                            color: root.surface
-                            border.width: 1
-                            border.color: root.hairline
-
-                            readonly property var hoveredItem: {
-                                var list = root.tagStatsData.tags || []
-                                for (var i = 0; i < list.length; i++) {
-                                    if (list[i].tag === root.hoveredSubjectTag) return list[i]
-                                }
-                                return null
-                            }
-
-                            ColumnLayout {
-                                anchors.fill: parent
-                                anchors.margins: Style.space(12)
-                                spacing: Style.space(8)
-
-                                SectionLabel {
-                                    Layout.fillWidth: true
-                                    fg: root.fg
-                                    text: "HOURS BY SUBJECT"
-                                }
-
-                                // Side-by-Side Content: Donut Left, Subject Breakdown Right
-                                Item {
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        spacing: Style.space(16)
-                                        visible: (root.tagStatsData.tags ? root.tagStatsData.tags.length : 0) > 0
-
-                                        // Left: Donut Chart
-                                        Item {
-                                            id: donutContainer
-                                            Layout.preferredWidth: Style.space(132)
-                                            Layout.preferredHeight: Style.space(132)
-                                            Layout.alignment: Qt.AlignVCenter
-                                            readonly property real ringWidth: Style.space(16)
-                                            readonly property real hoverRingWidth: Style.space(19)
-
-                                            Canvas {
-                                                id: donutCanvas
-                                                anchors.fill: parent
-                                                antialiasing: true
-
-                                                readonly property var tagsModel: root.tagStatsData.tags || []
-                                                readonly property int grandTotal: root.tagStatsData.grandTotalSeconds || 0
-                                                readonly property string hoveredTag: root.hoveredSubjectTag
-                                                readonly property var customColors: root.w ? root.w.tagColors : null
-
-                                                onTagsModelChanged: requestPaint()
-                                                onGrandTotalChanged: requestPaint()
-                                                onHoveredTagChanged: requestPaint()
-                                                onCustomColorsChanged: requestPaint()
-                                                onWidthChanged: requestPaint()
-                                                onHeightChanged: requestPaint()
-
-                                                onPaint: {
-                                                    var ctx = getContext("2d")
-                                                    ctx.clearRect(0, 0, width, height)
-
-                                                    var list = tagsModel
-                                                    var total = grandTotal
-                                                    if (!list || list.length === 0 || total <= 0) return
-
-                                                    var cx = width / 2
-                                                    var cy = height / 2
-                                                    var ringW = donutContainer.ringWidth
-                                                    var hoverRingW = donutContainer.hoverRingWidth
-                                                    var baseRadius = Math.min(cx, cy) - hoverRingW / 2 - Style.space(2)
-
-                                                    var startAngle = -Math.PI / 2
-                                                    var gap = list.length > 1 ? 0.03 : 0
-
-                                                    for (var i = 0; i < list.length; i++) {
-                                                        var item = list[i]
-                                                        var fraction = item.totalSeconds / total
-                                                        var sweep = fraction * Math.PI * 2
-                                                        if (sweep <= 0) continue
-
-                                                        var isHov = (hoveredTag === item.tag)
-                                                        var isDimmed = (hoveredTag !== "" && !isHov)
-                                                        var colHex = String(root.colorForTag(item.tag))
-
-                                                        var actualGap = sweep > gap * 1.5 ? gap : 0
-                                                        var a0 = startAngle + actualGap / 2
-                                                        var a1 = startAngle + sweep - actualGap / 2
-
-                                                        ctx.beginPath()
-                                                        ctx.arc(cx, cy, baseRadius, a0, a1, false)
-                                                        ctx.lineWidth = isHov ? hoverRingW : ringW
-                                                        ctx.strokeStyle = colHex
-                                                        ctx.globalAlpha = isDimmed ? 0.35 : 1.0
-                                                        ctx.stroke()
-
-                                                        startAngle += sweep
-                                                    }
-                                                    ctx.globalAlpha = 1.0
-                                                }
-                                            }
-
-                                            // Center label: Hours on top, Period / Subject below
-                                            Column {
-                                                anchors.centerIn: parent
-                                                width: Style.space(86)
-                                                spacing: Style.space(1)
-
-                                                Text {
-                                                    width: parent.width
-                                                    horizontalAlignment: Text.AlignHCenter
-                                                    elide: Text.ElideRight
-                                                    text: subjectStatsArea.hoveredItem
-                                                        ? subjectStatsArea.hoveredItem.hoursDec
-                                                        : root.tagStatsData.grandTotalHours
-                                                    font.family: Style.font.family
-                                                    font.pixelSize: Style.font.body
-                                                    font.bold: true
-                                                    color: root.fg
-                                                }
-
-                                                Text {
-                                                    width: parent.width
-                                                    horizontalAlignment: Text.AlignHCenter
-                                                    elide: Text.ElideRight
-                                                    text: subjectStatsArea.hoveredItem
-                                                        ? subjectStatsArea.hoveredItem.tag
-                                                        : (root.tagStatsScope === "today" ? "Today" : (root.tagStatsScope === "week" ? "7 Days" : (root.tagStatsScope === "month" ? "30 Days" : "Total")))
-                                                    font.family: Style.font.family
-                                                    font.pixelSize: Style.font.caption
-                                                    font.bold: Boolean(subjectStatsArea.hoveredItem)
-                                                    font.strikeout: Boolean(subjectStatsArea.hoveredItem && (root.listedTags, !root.isTagListed(subjectStatsArea.hoveredItem.tag)))
-                                                    color: subjectStatsArea.hoveredItem
-                                                        ? root.colorForTag(subjectStatsArea.hoveredItem.tag)
-                                                        : root.dim
-                                                }
-                                            }
-
-                                            MouseArea {
-                                                id: donutMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: root.hoveredSubjectTag !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
-
-                                                function tagAtPos(mx, my) {
-                                                    var list = root.tagStatsData.tags || []
-                                                    var total = root.tagStatsData.grandTotalSeconds || 0
-                                                    if (!list.length || total <= 0) return ""
-                                                    var cx = width / 2
-                                                    var cy = height / 2
-                                                    var dx = mx - cx
-                                                    var dy = my - cy
-                                                    var dist = Math.sqrt(dx * dx + dy * dy)
-                                                    var ringW = donutContainer.hoverRingWidth
-                                                    var baseRadius = Math.min(cx, cy) - ringW / 2 - Style.space(2)
-                                                    if (dist < baseRadius - ringW * 0.75 || dist > baseRadius + ringW * 0.75) {
-                                                        return ""
-                                                    }
-                                                    var angle = Math.atan2(dy, dx) - (-Math.PI / 2)
-                                                    if (angle < 0) angle += Math.PI * 2
-                                                    var targetFrac = angle / (Math.PI * 2)
-                                                    var acc = 0
-                                                    for (var i = 0; i < list.length; i++) {
-                                                        var frac = list[i].totalSeconds / total
-                                                        if (targetFrac >= acc && targetFrac <= acc + frac) {
-                                                            return list[i].tag
-                                                        }
-                                                        acc += frac
-                                                    }
-                                                    return ""
-                                                }
-
-                                                onPositionChanged: function(mouse) {
-                                                    root.hoveredSubjectTag = tagAtPos(mouse.x, mouse.y)
-                                                }
-                                                onExited: root.hoveredSubjectTag = ""
-                                                onClicked: function(mouse) {
-                                                    var t = tagAtPos(mouse.x, mouse.y)
-                                                    if (t === "" || !root.w) return
-                                                    if (root.isTagListed(t)) root.w.addTag(t)
-                                                    else root.w.recoverTag(t)
-                                                }
-                                            }
-                                        }
-
-                                        // Right: Subject Breakdown Legend List
-                                        ListView {
-                                            id: tagList
-                                            Layout.fillWidth: true
-                                            Layout.fillHeight: true
-                                            readonly property real contentH: count * Style.space(28) + Math.max(0, count - 1) * spacing
-                                            topMargin: Math.max(0, (height - contentH) / 2)
-                                            clip: true
-                                            spacing: Style.space(3)
-                                            boundsBehavior: Flickable.StopAtBounds
-                                            model: root.tagStatsData.tags
-                                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-
-                                            delegate: Rectangle {
-                                                readonly property color tagCol: root.colorForTag(modelData.tag)
-                                                readonly property bool isActive: String(modelData.tag).toLowerCase() === String(root.activeTag).toLowerCase()
-                                                readonly property bool isHov: root.hoveredSubjectTag === modelData.tag
-                                                readonly property bool isListed: (root.listedTags, root.isTagListed(modelData.tag))
-                                                width: tagList.width
-                                                height: Style.space(28)
-                                                radius: Style.space(6)
-                                                color: (tagRowMouse.containsMouse || isHov)
-                                                    ? root.surfaceHover
-                                                    : (isActive ? Qt.rgba(tagCol.r, tagCol.g, tagCol.b, 0.10) : "transparent")
-                                                border.width: isActive ? 1 : 0
-                                                border.color: Qt.rgba(tagCol.r, tagCol.g, tagCol.b, 0.45)
-
-                                                RowLayout {
-                                                    anchors.fill: parent
-                                                    anchors.leftMargin: Style.space(8)
-                                                    anchors.rightMargin: Style.space(8)
-                                                    spacing: Style.space(8)
-
-                                                    Rectangle {
-                                                        width: Style.space(8)
-                                                        height: width
-                                                        radius: width / 2
-                                                        color: tagCol
-                                                    }
-                                                    Text {
-                                                        Layout.fillWidth: true
-                                                        elide: Text.ElideRight
-                                                        text: modelData.tag
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.bodySmall
-                                                        font.bold: isActive || isHov
-                                                        font.strikeout: !isListed
-                                                        color: isListed ? root.fg : root.dim
-                                                    }
-                                                    Text {
-                                                        text: modelData.hoursDec
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.bodySmall
-                                                        font.bold: true
-                                                        color: root.fg
-                                                    }
-                                                    Text {
-                                                        Layout.preferredWidth: Style.space(34)
-                                                        horizontalAlignment: Text.AlignRight
-                                                        text: modelData.percent + "%"
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.bodySmall
-                                                        color: root.dim
-                                                    }
-                                                }
-
-                                                MouseArea {
-                                                    id: tagRowMouse
-                                                    anchors.fill: parent
-                                                    hoverEnabled: true
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onEntered: root.hoveredSubjectTag = modelData.tag
-                                                    onExited: if (root.hoveredSubjectTag === modelData.tag) root.hoveredSubjectTag = ""
-                                                    onClicked: {
-                                                        if (!root.w) return
-                                                        if (isListed) root.w.addTag(modelData.tag)
-                                                        else root.w.recoverTag(modelData.tag)
-                                                    }
-                                                }
-
-                                                PanelToolTip {
-                                                    visible: tagRowMouse.containsMouse
-                                                    text: modelData.sessionCount + " Sessions · " + modelData.formatted
-                                                        + (isListed ? " · Click: set as active subject" : " · Click: recover archived subject")
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        visible: (root.tagStatsData.tags ? root.tagStatsData.tags.length : 0) === 0
-                                        text: (!root.w || root.w.history.length === 0)
-                                            ? "No study activity yet"
-                                            : "No sessions logged for " + (root.tagStatsScope === "today" ? "Today" : (root.tagStatsScope === "week" ? "the last 7 days" : (root.tagStatsScope === "month" ? "the last 30 days" : "Total")))
-                                        font.family: Style.font.family
-                                        font.pixelSize: Style.font.bodySmall
-                                        color: root.dim
-                                    }
-                                }
-                            }
-                        }
-
-                        // =====================================================
-                        // 3. Session Depth & Quality Card
-                        // =====================================================
-                        Rectangle {
-                            id: qualityCard
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: qualityCol.implicitHeight + Style.space(24)
-                            radius: Style.space(12)
-                            color: root.surface
-                            border.width: 1
-                            border.color: root.hairline
-
-                            readonly property var qData: root.sessionQualityData
-                            readonly property color deepCol: Commons.Color.accent
-                            readonly property color focusedCol: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.50)
-                            readonly property color shallowCol: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.22)
-
-                            ColumnLayout {
-                                id: qualityCol
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: Style.space(12)
-                                spacing: Style.space(8)
-
-                                // Header: SESSION DEPTH & QUALITY + Deep Work: 68%
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: Style.space(6)
-
-                                    SectionLabel {
-                                        Layout.fillWidth: true
-                                        fg: root.fg
-                                        text: "SESSION DEPTH & QUALITY"
-                                    }
-
-                                    Text {
-                                        text: qualityCard.qData.totalCount > 0
-                                            ? ("Deep Work: " + qualityCard.qData.deepPct + "%")
-                                            : "No sessions"
-                                        font.family: Style.font.family
-                                        font.pixelSize: Style.font.caption
-                                        font.bold: true
-                                        color: qualityCard.qData.deepPct >= 50 ? Commons.Color.accent : root.dim
-                                    }
-                                }
-
-                                // Stacked Distribution Bar (Deep | Focused | Shallow)
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    height: Style.space(8)
-                                    radius: height / 2
-                                    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
-                                    clip: true
-
-                                    Row {
-                                        id: depthBarRow
-                                        anchors.fill: parent
-                                        spacing: Style.space(2)
-                                        visible: qualityCard.qData.totalSeconds > 0
-                                        readonly property int activeCount: (qualityCard.qData.deepRatio > 0 ? 1 : 0)
-                                            + (qualityCard.qData.focusedRatio > 0 ? 1 : 0)
-                                            + (qualityCard.qData.shallowRatio > 0 ? 1 : 0)
-                                        readonly property real usableWidth: Math.max(0, width - spacing * Math.max(0, activeCount - 1))
-
-                                        Rectangle {
-                                            width: depthBarRow.usableWidth * qualityCard.qData.deepRatio
-                                            height: parent.height
-                                            radius: height / 2
-                                            color: qualityCard.deepCol
-                                            visible: qualityCard.qData.deepRatio > 0
-                                        }
-                                        Rectangle {
-                                            width: depthBarRow.usableWidth * qualityCard.qData.focusedRatio
-                                            height: parent.height
-                                            radius: height / 2
-                                            color: qualityCard.focusedCol
-                                            visible: qualityCard.qData.focusedRatio > 0
-                                        }
-                                        Rectangle {
-                                            width: depthBarRow.usableWidth * qualityCard.qData.shallowRatio
-                                            height: parent.height
-                                            radius: height / 2
-                                            color: qualityCard.shallowCol
-                                            visible: qualityCard.qData.shallowRatio > 0
-                                        }
-                                    }
-                                }
-
-                                // 3 Quality Tier Tiles: Deep (≥50m) | Focused (25–50m) | Shallow (<25m)
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: Style.space(6)
-
-                                    Repeater {
-                                        model: qualityCard.qData.tiers
-
-                                        Rectangle {
-                                            readonly property bool isDeep: modelData.key === "deep"
-                                            readonly property bool isFocused: modelData.key === "focused"
-                                            Layout.fillWidth: true
-                                            Layout.preferredWidth: 1
-                                            Layout.preferredHeight: Style.space(56)
-                                            radius: Style.space(8)
-                                            color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.04)
-                                            border.width: isDeep && modelData.seconds > 0 ? 1.5 : 1
-                                            border.color: isDeep && modelData.seconds > 0
-                                                ? Commons.Color.accent
-                                                : root.hairline
-
-                                            Column {
-                                                anchors.centerIn: parent
-                                                spacing: Style.space(2)
-
-                                                Row {
-                                                    anchors.horizontalCenter: parent.horizontalCenter
-                                                    spacing: Style.space(4)
-
-                                                    Rectangle {
-                                                        anchors.verticalCenter: parent.verticalCenter
-                                                        width: Style.space(7)
-                                                        height: width
-                                                        radius: width / 2
-                                                        color: isDeep ? qualityCard.deepCol : (isFocused ? qualityCard.focusedCol : qualityCard.shallowCol)
-                                                    }
-
-                                                    Text {
-                                                        text: modelData.label + " (" + modelData.subLabel + ")"
-                                                        font.family: Style.font.family
-                                                        font.pixelSize: Style.font.caption * 0.90
-                                                        font.bold: true
-                                                        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.85)
-                                                    }
-                                                }
-
-                                                Text {
-                                                    anchors.horizontalCenter: parent.horizontalCenter
-                                                    text: modelData.hoursText + " · " + modelData.percent + "%"
-                                                    font.family: Style.font.family
-                                                    font.pixelSize: Style.font.bodySmall
-                                                    font.bold: true
-                                                    color: root.fg
-                                                }
-
-                                                Text {
-                                                    anchors.horizontalCenter: parent.horizontalCenter
-                                                    text: modelData.count + (modelData.count === 1 ? " session" : " sessions")
-                                                    font.family: Style.font.family
-                                                    font.pixelSize: Style.font.caption * 0.86
-                                                    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-                                                }
-                                            }
-
-                                            MouseArea {
-                                                id: qTierMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                            }
-
-                                            PanelToolTip {
-                                                visible: qTierMouse.containsMouse
-                                                text: modelData.label + " (" + modelData.subLabel + ") · "
-                                                    + Model.formatDurationHuman(modelData.seconds) + " across "
-                                                    + modelData.count + (modelData.count === 1 ? " session" : " sessions")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    StatsTab {
+                        id: statsTab
+                        panel: root
                     }
 
                     // =========================================================
@@ -2464,306 +1526,11 @@ Panel {
             }
 
             // -----------------------------------------------------------------
-            // Subject Menu (floats above content → panel dimensions stay constant)
+            // Subject Menu (floats above content -> panel dimensions stay constant)
             // -----------------------------------------------------------------
-            MouseArea {
-                anchors.fill: parent
-                z: 50
-                visible: root.tagMenuOpen
-                onClicked: root.closeTagMenu()
-            }
-
-            Rectangle {
-                id: tagMenu
-                z: 51
-                x: root.tagMenuX
-                y: root.tagMenuY
-                width: Style.space(290)
-                height: Math.max(tagMenuCol.implicitHeight + Style.space(16), root.activeColorTarget.length > 0 ? (root.paletteTargetY + (typeof colorPaletteCard !== "undefined" && colorPaletteCard && colorPaletteCard.implicitHeight > 0 ? colorPaletteCard.implicitHeight : Style.space(200)) + Style.space(12)) : 0)
-                Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                radius: Style.space(10)
-                color: Commons.Color.popups.background
-                border.width: 1
-                border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
-                visible: opacity > 0
-                opacity: root.tagMenuOpen ? 1 : 0
-                Behavior on opacity { NumberAnimation { duration: 120 } }
-
-                // Do not propagate clicks inside menu to close area
-                MouseArea { anchors.fill: parent }
-
-                Column {
-                    id: tagMenuCol
-                    anchors.top: parent.top
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.margins: Style.space(8)
-                    spacing: Style.space(6)
-
-                    // Input on top: color preview + type → create new subject
-                    RowLayout {
-                        id: tagInputRow
-                        width: parent.width
-                        spacing: Style.space(6)
-
-                        // Color picker button for new subject
-                        Rectangle {
-                            id: newTagColorBtn
-                            Layout.preferredWidth: Style.space(30)
-                            Layout.preferredHeight: Style.space(30)
-                            radius: Style.space(15)
-                            readonly property color previewCol: root.newTagColor.length > 0
-                                ? root.newTagColor
-                                : (tagInput.text.trim().length > 0 ? Model.tagColor(tagInput.text.trim(), root.w ? root.w.tagColors : null) : Commons.Color.accent)
-                            color: previewCol
-                            border.width: root.activeColorTarget === "__new__" ? 2 : 1
-                            border.color: root.activeColorTarget === "__new__" ? root.fg : Qt.rgba(0, 0, 0, 0.25)
-
-                            Text {
-                                anchors.centerIn: parent
-                                visible: root.newTagColor.length === 0 && tagInput.text.trim().length === 0
-                                text: "󰏘"
-                                font.family: Style.font.family
-                                font.pixelSize: Style.font.iconLarge
-                                color: "#ffffff"
-                            }
-
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    root.openColorPaletteForTag("__new__", newTagColorBtn)
-                                }
-                            }
-
-                            PanelToolTip {
-                                visible: parent.containsMouse || false
-                                text: root.newTagColor.length > 0 ? ("Selected color: " + root.newTagColor) : "Choose color (optional)"
-                            }
-                        }
-
-                        TextField {
-                            id: tagInput
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: Style.space(30)
-                            foreground: root.fg
-                            placeholderText: "New Subject…"
-                            font.family: Style.font.family
-                            font.pixelSize: Style.font.body
-                            maximumLength: 24
-                            onAccepted: root.submitNewTag()
-                            Keys.onEscapePressed: function(event) {
-                                event.accepted = true
-                                if (root.activeColorTarget.length > 0) colorPaletteCard.cancelAndClose()
-                                else root.closeTagMenu()
-                            }
-                        }
-
-                        Rectangle {
-                            Layout.preferredWidth: Style.space(30)
-                            Layout.preferredHeight: Style.space(30)
-                            radius: Style.space(6)
-                            readonly property bool can: tagInput.text.trim().length > 0
-                            color: can ? Commons.Color.accent : root.surface
-                            Text {
-                                anchors.centerIn: parent
-                                text: "󰐕"
-                                font.family: Style.font.family
-                                font.pixelSize: Style.font.icon
-                                color: parent.can ? Commons.Color.popups.background : root.dim
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.submitNewTag()
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        width: parent.width
-                        height: 1
-                        color: root.hairline
-                    }
-
-                    // Filtered list of existing subjects
-                    ListView {
-                        id: tagMenuList
-                        readonly property var filtered: {
-                            var all = root.w ? root.w.recentTags : []
-                            var q = tagInput.text.trim().toLowerCase()
-                            if (q.length === 0) return all
-                            return all.filter(function(t) { return t.toLowerCase().indexOf(q) !== -1 })
-                        }
-                        readonly property real rowH: Style.space(38)
-                        width: parent.width
-                        height: Math.max(rowH, Math.min(filtered.length, 6) * (rowH + spacing))
-                        implicitHeight: height
-                        spacing: Style.space(2)
-                        clip: true
-                        boundsBehavior: Flickable.StopAtBounds
-                        model: filtered
-                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-
-                        delegate: Rectangle {
-                            id: tagRowItem
-                            readonly property bool sel: String(modelData).toLowerCase() === String(root.activeTag).toLowerCase()
-                            readonly property color tagCol: root.colorForTag(modelData)
-                            readonly property bool isColorTarget: root.activeColorTarget === modelData
-                            readonly property bool isHovered: rowHover.hovered || rowMouse.containsMouse || dotMouse.containsMouse || palIconMouse.containsMouse || trashMouse.containsMouse
-                            width: tagMenuList.width
-                            height: tagMenuList.rowH
-                            radius: Style.space(6)
-                            color: isColorTarget
-                                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-                                : (sel ? Qt.rgba(tagCol.r, tagCol.g, tagCol.b, 0.18)
-                                       : (tagRowItem.isHovered ? root.surfaceHover : "transparent"))
-
-                            HoverHandler {
-                                id: rowHover
-                            }
-
-                            MouseArea {
-                                id: rowMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (root.w) root.w.addTag(modelData)
-                                    root.closeTagMenu()
-                                }
-                            }
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: Style.space(8)
-                                anchors.rightMargin: Style.space(6)
-                                spacing: Style.space(6)
-
-                                // Clickable color dot
-                                Rectangle {
-                                    id: tagDotBtn
-                                    Layout.preferredWidth: Style.space(12)
-                                    Layout.preferredHeight: Style.space(12)
-                                    radius: Style.space(6)
-                                    color: tagCol
-                                    border.width: isColorTarget ? 2 : (dotMouse.containsMouse ? 1.5 : 1)
-                                    border.color: isColorTarget ? Commons.Color.accent : (dotMouse.containsMouse ? root.fg : Qt.rgba(0, 0, 0, 0.2))
-
-                                    MouseArea {
-                                        id: dotMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -Style.space(4)
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            root.openColorPaletteForTag(modelData, tagRowItem)
-                                        }
-                                    }
-
-                                    PanelToolTip {
-                                        visible: dotMouse.containsMouse
-                                        text: "Customize color for “" + modelData + "”"
-                                    }
-                                }
-
-                                Text {
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                    text: modelData
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.body
-                                    font.bold: sel
-                                    color: root.fg
-                                }
-
-                                // Color palette icon
-                                Text {
-                                    id: tagPalIcon
-                                    Layout.rightMargin: Style.space(2)
-                                    visible: isColorTarget || tagRowItem.isHovered
-                                    text: "󰏘"
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.body * 1.25
-                                    color: isColorTarget ? Commons.Color.accent : (palIconMouse.containsMouse ? Commons.Color.accent : root.dim)
-
-                                    MouseArea {
-                                        id: palIconMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -Style.space(4)
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            root.openColorPaletteForTag(modelData, tagRowItem)
-                                        }
-                                    }
-
-                                    PanelToolTip {
-                                        visible: palIconMouse.containsMouse
-                                        text: "Customize color"
-                                    }
-                                }
-
-                                // Checkmark when active
-                                Text {
-                                    visible: sel && !tagRowItem.isHovered && !isColorTarget
-                                    text: "󰄬"
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.body * 1.25
-                                    color: tagCol
-                                }
-
-                                // Archive icon
-                                Text {
-                                    visible: tagRowItem.isHovered
-                                    text: "󰀼"
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.body * 1.25
-                                    color: trashMouse.containsMouse ? Commons.Color.accent : root.dim
-
-                                    MouseArea {
-                                        id: trashMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -Style.space(4)
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (root.w) {
-                                            if (root.activeColorTarget === modelData) root.activeColorTarget = ""
-                                            root.w.removeTag(modelData)
-                                        }
-                                    }
-
-                                    PanelToolTip {
-                                        visible: trashMouse.containsMouse
-                                        text: "Archive subject"
-                                    }
-                                }
-                            }
-                        }
-
-                        Text {
-                            anchors.centerIn: parent
-                            visible: tagMenuList.count === 0
-                            text: "Enter → create \"" + tagInput.text.trim() + "\""
-                            width: parent.width
-                            horizontalAlignment: Text.AlignHCenter
-                            elide: Text.ElideRight
-                            font.family: Style.font.family
-                            font.pixelSize: Style.font.bodySmall
-                            color: root.dim
-                        }
-                    }
-                }
-
-                // Floating / tracking color picker menu (directly positioned above selected tag)
-                ColorPicker {
-                    id: colorPaletteCard
-                    panel: root
-                    z: 60
-                    x: Style.space(8)
-                    width: parent.width - Style.space(16)
-                    y: root.paletteTargetY
-                }
+            TagMenu {
+                id: tagMenuOverlay
+                panel: root
             }
         }
     }
