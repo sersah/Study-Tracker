@@ -3,6 +3,7 @@
 var API_BASE = "https://api.notion.com/v1";
 var API_VERSION = "2022-06-28";
 var DEFAULT_MIN_MINUTES = 10;
+var MAX_SYNCED_UNANNOTATED = 50;
 
 var COLUMN_ORDER = ["tag", "duration", "description", "confidence", "depth", "date"];
 
@@ -161,13 +162,14 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
         ? prevSchema.propertyIds
         : {};
 
+    var hasOwn = Object.prototype.hasOwnProperty;
     var titleProp = "";
     var titleId = "";
-    var propById = {};
-    var propByLowerName = {};
+    var propById = Object.create(null);
+    var propByLowerName = Object.create(null);
 
     for (var pName in props) {
-        if (!props.hasOwnProperty(pName)) continue;
+        if (!hasOwn.call(props, pName)) continue;
         var p = props[pName];
         if (!p) continue;
         if (p.id) propById[p.id] = { name: pName, prop: p };
@@ -192,11 +194,11 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
         if (key === "description") {
             // Prefer Description as the database's title column; also support legacy rich_text Description
             var richFound = null;
-            if (props[desiredName] && props[desiredName].type === "rich_text") {
+            if (hasOwn.call(props, desiredName) && props[desiredName] && props[desiredName].type === "rich_text") {
                 richFound = { name: desiredName, prop: props[desiredName] };
             } else if (propByLowerName[desiredName.toLowerCase()] && propByLowerName[desiredName.toLowerCase()].prop.type === "rich_text") {
                 richFound = propByLowerName[desiredName.toLowerCase()];
-            } else if (prevIds.description && propById[prevIds.description] && propById[prevIds.description].prop.type === "rich_text") {
+            } else if (hasOwn.call(prevIds, "description") && prevIds.description && propById[prevIds.description] && propById[prevIds.description].prop.type === "rich_text") {
                 richFound = propById[prevIds.description];
             }
 
@@ -233,11 +235,11 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
 
         // 1. Exact or case-insensitive name match; 2. Fallback to cached property ID if user renamed it in Notion
         var found = null;
-        if (props[desiredName]) {
+        if (hasOwn.call(props, desiredName) && props[desiredName]) {
             found = { name: desiredName, prop: props[desiredName] };
         } else if (propByLowerName[desiredName.toLowerCase()]) {
             found = propByLowerName[desiredName.toLowerCase()];
-        } else if (prevIds[key] && propById[prevIds[key]]
+        } else if (hasOwn.call(prevIds, key) && prevIds[key] && propById[prevIds[key]]
             && (propById[prevIds[key]].prop.type === expectedType || (key === "duration" && propById[prevIds[key]].prop.type === "number"))) {
             found = propById[prevIds[key]];
         }
@@ -301,7 +303,7 @@ function buildDurationFormula(dateColName) {
 function buildColumnDefinition(key, seedTags, tagColorFn, dateColName) {
     if (key === "tag") {
         var opts = [];
-        var seen = {};
+        var seen = Object.create(null);
         if (Array.isArray(seedTags)) {
             for (var i = 0; i < seedTags.length; i++) {
                 var clean = sanitizeSelectName(seedTags[i]);
@@ -460,13 +462,14 @@ function buildUpdatePagePayload(entry, schema, columnNames) {
 }
 
 // Queue helpers (pure, return new arrays for clean QML property change notifications)
-function createQueueItem(durationSeconds, endDate, tag, mode) {
+function createQueueItem(durationSeconds, endDate, tag, mode, databaseId) {
     var dur = Math.max(60, Math.floor(durationSeconds || 0));
     var end = (endDate instanceof Date) ? new Date(endDate.getTime()) : new Date(endDate);
     if (isNaN(end.getTime())) end = new Date();
     var start = new Date(end.getTime() - dur * 1000);
     return {
         id: "nq_" + end.getTime() + "_" + Math.floor(Math.random() * 10000),
+        databaseId: String(databaseId || "").trim(),
         tag: String(tag || "General").trim() || "General",
         mode: mode || "pomodoro",
         durationSeconds: dur,
@@ -527,6 +530,32 @@ function dismissItem(queue, id) {
     return out;
 }
 
+function removeItem(queue, id) {
+    var list = Array.isArray(queue) ? queue : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id !== id) out.push(list[i]);
+    }
+    return out;
+}
+
+function pruneSyncedUnannotated(queue, maxSynced) {
+    var list = Array.isArray(queue) ? queue : [];
+    var limit = (typeof maxSynced === "number" && maxSynced >= 0) ? Math.floor(maxSynced) : MAX_SYNCED_UNANNOTATED;
+    var out = [];
+    var syncedCount = 0;
+    for (var i = 0; i < list.length; i++) {
+        var item = list[i];
+        if (!item) continue;
+        if (item.syncStatus === "synced" && !item.annotated) {
+            if (syncedCount >= limit) continue;
+            syncedCount++;
+        }
+        out.push(item);
+    }
+    return out;
+}
+
 function markSyncResult(queue, id, result) {
     var list = Array.isArray(queue) ? queue : [];
     var out = [];
@@ -535,7 +564,8 @@ function markSyncResult(queue, id, result) {
         if (!item) continue;
         if (item.id === id) {
             var next = cloneItem(item);
-            if (result && result.ok) {
+            var hasPageId = Boolean((result && result.pageId) || next.pageId);
+            if (result && result.ok && (!result.wasCreate || hasPageId)) {
                 if (result.pageId) next.pageId = result.pageId;
                 next.lastError = "";
                 // If the user annotated/dismissed while a create was in flight, follow up with an update
@@ -545,22 +575,28 @@ function markSyncResult(queue, id, result) {
                     continue; // Both synced and annotated/dismissed -> prune
                 }
             } else {
+                if (result && result.clearPageId) next.pageId = "";
                 next.syncStatus = "error";
-                next.lastError = (result && result.error) ? String(result.error) : "Sync failed";
+                next.lastError = (result && result.error)
+                    ? String(result.error)
+                    : ((result && result.ok && result.wasCreate) ? "Notion did not return a page ID" : "Sync failed");
             }
             out.push(next);
         } else {
             out.push(item);
         }
     }
-    return out;
+    return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED);
 }
 
-function nextPendingItem(queue, excludeIds) {
+function nextPendingItem(queue, excludeIds, databaseId) {
     var list = Array.isArray(queue) ? queue : [];
+    var checkDb = (databaseId !== undefined && databaseId !== null);
+    var targetDb = checkDb ? String(databaseId).trim() : "";
     for (var i = 0; i < list.length; i++) {
         var it = list[i];
         if (!it || (excludeIds && excludeIds[it.id])) continue;
+        if (checkDb && (!it.databaseId || it.databaseId !== targetDb)) continue;
         if (it.syncStatus === "pending_create" || it.syncStatus === "pending_update" || it.syncStatus === "error") {
             return it;
         }
@@ -570,17 +606,17 @@ function nextPendingItem(queue, excludeIds) {
 
 function parseNotionError(status, responseText) {
     if (status === 0) return "Offline or network unreachable";
+    if (status === 429) return "Notion rate limit reached — will retry";
     var parsed = null;
     try {
         if (responseText) parsed = JSON.parse(responseText);
     } catch (e) {}
     if (parsed && parsed.message) {
         if (status === 401) return "Invalid Notion token (" + parsed.message + ")";
-        if (status === 404) return "Database not found — make sure you shared it with your integration";
+        if (status === 404) return "Page or database not found — make sure you shared it with your integration";
         return parsed.message;
     }
     if (status === 401) return "Invalid Notion integration token";
-    if (status === 404) return "Database not found or integration not connected";
-    if (status === 429) return "Notion rate limit reached — will retry";
+    if (status === 404) return "Page or database not found or integration not connected";
     return "Notion API error (HTTP " + status + ")";
 }

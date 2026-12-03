@@ -28,9 +28,21 @@ Flickable {
 
     onVisibleChanged: {
         if (!visible) {
+            showToken = false
             focusedCardFields = 0
             focusedColumnFields = 0
+            stopSyncPulse()
         }
+    }
+
+    function stopSyncPulse() {
+        syncPulseAnim.stop()
+        syncTogglePill.pulseGlow = 0
+        syncTogglePill.scale = 1
+    }
+
+    function releaseInputFocus() {
+        if (panel && panel.refocusKeyCatcher) panel.refocusKeyCatcher()
     }
 
     readonly property bool inputFocused: tokenField.activeFocus
@@ -38,13 +50,59 @@ Flickable {
         || focusedCardFields > 0
         || focusedColumnFields > 0
 
-    readonly property var unannotatedItems: {
+    ListModel {
+        id: unannotatedModel
+    }
+
+    function syncUnannotatedModel() {
         var q = (w && Array.isArray(w.notionQueue)) ? w.notionQueue : []
-        var out = []
+        var items = []
+        var idSet = Object.create(null)
         for (var i = 0; i < q.length; i++) {
-            if (q[i] && !q[i].annotated) out.push(q[i])
+            if (q[i] && !q[i].annotated) {
+                items.push(q[i])
+                idSet[q[i].id] = true
+            }
         }
-        return out
+        // Remove rows no longer present
+        for (var r = unannotatedModel.count - 1; r >= 0; r--) {
+            if (!idSet[unannotatedModel.get(r).itemId]) {
+                unannotatedModel.remove(r)
+            }
+        }
+        // Insert, move, or update existing rows in-place so active TextFields keep focus
+        for (var idx = 0; idx < items.length; idx++) {
+            var it = items[idx]
+            var found = -1
+            for (var j = idx; j < unannotatedModel.count; j++) {
+                if (unannotatedModel.get(j).itemId === it.id) {
+                    found = j
+                    break
+                }
+            }
+            var rowObj = {
+                itemId: String(it.id || ""),
+                tag: String(it.tag || "General"),
+                durationSeconds: Number(it.durationSeconds || 0),
+                startIso: String(it.startIso || ""),
+                endIso: String(it.endIso || ""),
+                description: String(it.description || ""),
+                confidence: String(it.confidence || ""),
+                syncStatus: String(it.syncStatus || "pending_create"),
+                lastError: String(it.lastError || "")
+            }
+            if (found === -1) {
+                unannotatedModel.insert(idx, rowObj)
+            } else {
+                if (found !== idx) unannotatedModel.move(found, idx, 1)
+                var cur = unannotatedModel.get(idx)
+                for (var k in rowObj) {
+                    if (cur[k] !== rowObj[k]) {
+                        unannotatedModel.setProperty(idx, k, rowObj[k])
+                    }
+                }
+            }
+        }
     }
 
     readonly property var backgroundSyncItems: {
@@ -54,6 +112,13 @@ Flickable {
             if (q[i] && q[i].annotated && q[i].syncStatus !== "synced") out.push(q[i])
         }
         return out
+    }
+
+    readonly property bool hasBackgroundErrors: {
+        for (var i = 0; i < backgroundSyncItems.length; i++) {
+            if (backgroundSyncItems[i] && backgroundSyncItems[i].syncStatus === "error") return true
+        }
+        return false
     }
 
     function getDraft(id, fallbackDesc, fallbackConf) {
@@ -104,6 +169,15 @@ Flickable {
         target: notionTab.w
         function onNotionTokenChanged() { notionTab.syncFieldsFromWidget() }
         function onNotionDatabaseInputChanged() { notionTab.syncFieldsFromWidget() }
+        function onNotionQueueChanged() { notionTab.syncUnannotatedModel() }
+        function onNotionEnabledChanged() {
+            if (notionTab.w && notionTab.w.notionEnabled) notionTab.stopSyncPulse()
+        }
+        function onNotionSetupSucceeded() {
+            if (notionTab.w && !notionTab.w.notionEnabled && notionTab.setupExpanded && notionTab.visible) {
+                syncPulseAnim.restart()
+            }
+        }
         function onNotionConfigReadyChanged() {
             if (notionTab.w && notionTab.w.notionConfigReady) {
                 notionTab.syncFieldsFromWidget()
@@ -112,8 +186,19 @@ Flickable {
         }
     }
 
+    Connections {
+        target: notionTab.panel
+        function onOpenedChanged() {
+            if (notionTab.panel && !notionTab.panel.opened) {
+                notionTab.showToken = false
+                notionTab.stopSyncPulse()
+            }
+        }
+    }
+
     Component.onCompleted: {
         syncFieldsFromWidget()
+        syncUnannotatedModel()
         if (w && w.notionConfigReady) {
             setupExpanded = !w.notionConfigured
         }
@@ -164,7 +249,7 @@ Flickable {
                     }
 
                     Rectangle {
-                        visible: notionTab.unannotatedItems.length > 0
+                        visible: unannotatedModel.count > 0
                         implicitWidth: countBadgeTxt.implicitWidth + Style.space(10)
                         implicitHeight: Style.space(18)
                         radius: Style.space(9)
@@ -173,7 +258,7 @@ Flickable {
                         Text {
                             id: countBadgeTxt
                             anchors.centerIn: parent
-                            text: "" + notionTab.unannotatedItems.length
+                            text: "" + unannotatedModel.count
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption * 0.9
                             font.bold: true
@@ -234,22 +319,22 @@ Flickable {
 
                 // Empty state
                 Text {
-                    visible: notionTab.unannotatedItems.length === 0
+                    visible: unannotatedModel.count === 0
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: !(notionTab.w && notionTab.w.notionConfigured)
-                        ? "Connect your Notion database below to auto-log study sessions and add notes & confidence here."
+                        ? "Connect your Notion database below to log study sessions and add notes & confidence here."
                         : (!(notionTab.w && notionTab.w.notionEnabled)
-                            ? "Auto-log is paused. Turn it on in Notion Setup below to log sessions automatically."
+                            ? "Notion Sync is off. Turn it on in Notion Setup below to start logging sessions."
                             : ("All caught up. Completed Pomodoros and sessions ≥ " + (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m will appear here."))
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
                     color: notionTab.dim
                 }
 
-                // Session annotation cards
+                // Session annotation cards (backed by ListModel so sync updates preserve focus)
                 Repeater {
-                    model: notionTab.unannotatedItems
+                    model: unannotatedModel
 
                     Rectangle {
                         id: card
@@ -258,12 +343,12 @@ Flickable {
                         radius: Style.space(9)
                         color: Qt.rgba(notionTab.fg.r, notionTab.fg.g, notionTab.fg.b, 0.04)
                         border.width: 1
-                        border.color: modelData.syncStatus === "error"
+                        border.color: model.syncStatus === "error"
                             ? Qt.rgba(0.94, 0.27, 0.27, 0.4)
                             : notionTab.hairline
 
-                        readonly property string itemId: modelData.id
-                        readonly property var currentDraft: notionTab.getDraft(itemId, modelData.description, modelData.confidence)
+                        readonly property string cardItemId: model.itemId
+                        readonly property var currentDraft: notionTab.getDraft(cardItemId, model.description, model.confidence)
                         property string selectedConfidence: currentDraft.confidence
 
                         Component.onCompleted: {
@@ -276,12 +361,13 @@ Flickable {
                             var desc = cardDescField.text.trim()
                             var conf = card.selectedConfidence
                             cardDescField.focus = false
-                            notionTab.clearDraft(card.itemId)
+                            notionTab.releaseInputFocus()
+                            notionTab.clearDraft(card.cardItemId)
                             if (desc.length === 0 && conf.length === 0) {
-                                notionTab.w.dismissNotionSession(card.itemId)
+                                notionTab.w.dismissNotionSession(card.cardItemId)
                                 return
                             }
-                            notionTab.w.annotateNotionSession(card.itemId, desc, conf)
+                            notionTab.w.annotateNotionSession(card.cardItemId, desc, conf)
                         }
 
                         Column {
@@ -301,11 +387,12 @@ Flickable {
                                     Layout.preferredWidth: Style.space(8)
                                     Layout.preferredHeight: Style.space(8)
                                     radius: Style.space(4)
-                                    color: notionTab.panel ? notionTab.panel.colorForTag(modelData.tag) : Commons.Color.accent
+                                    color: notionTab.panel ? notionTab.panel.colorForTag(model.tag) : Commons.Color.accent
                                 }
 
                                 Text {
-                                    text: Notion.formatSessionTitle(modelData.tag, modelData.durationSeconds)
+                                    text: Notion.formatSessionTitle(model.tag, model.durationSeconds)
+                                    textFormat: Text.PlainText
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.body
                                     font.bold: true
@@ -315,7 +402,7 @@ Flickable {
                                 }
 
                                 Text {
-                                    text: Notion.formatTimeShort(modelData.startIso) + "–" + Notion.formatTimeShort(modelData.endIso)
+                                    text: Notion.formatTimeShort(model.startIso) + "–" + Notion.formatTimeShort(model.endIso)
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption * 0.92
                                     color: notionTab.dim
@@ -332,7 +419,7 @@ Flickable {
                                     Text {
                                         id: depthTxt
                                         anchors.centerIn: parent
-                                        text: Notion.sessionDepthLabel(modelData.durationSeconds)
+                                        text: Notion.sessionDepthLabel(model.durationSeconds)
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.caption * 0.85
                                         color: notionTab.dim
@@ -348,15 +435,15 @@ Flickable {
 
                                     Text {
                                         anchors.centerIn: parent
-                                        text: modelData.syncStatus === "synced"
+                                        text: model.syncStatus === "synced"
                                             ? "✓"
-                                            : (modelData.syncStatus === "error" ? "!" : "↻")
+                                            : (model.syncStatus === "error" ? "!" : "↻")
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.bodySmall
                                         font.bold: true
-                                        color: modelData.syncStatus === "synced"
+                                        color: model.syncStatus === "synced"
                                             ? "#10b981"
-                                            : (modelData.syncStatus === "error" ? "#ef4444" : Commons.Color.accent)
+                                            : (model.syncStatus === "error" ? "#ef4444" : Commons.Color.accent)
                                     }
 
                                     MouseArea {
@@ -367,15 +454,15 @@ Flickable {
 
                                     PanelToolTip {
                                         visible: statusIconMouse.containsMouse
-                                        text: modelData.syncStatus === "synced"
+                                        text: model.syncStatus === "synced"
                                             ? "Logged to Notion"
-                                            : (modelData.syncStatus === "error"
-                                                ? ("Sync error: " + (modelData.lastError || "will retry"))
+                                            : (model.syncStatus === "error"
+                                                ? ("Sync error: " + (model.lastError || "will retry"))
                                                 : "Queued for Notion sync")
                                     }
                                 }
 
-                                // Dismiss button
+                                // Dismiss / discard button
                                 Rectangle {
                                     Layout.preferredWidth: Style.space(20)
                                     Layout.preferredHeight: Style.space(20)
@@ -397,14 +484,21 @@ Flickable {
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
-                                            notionTab.clearDraft(card.itemId)
-                                            if (notionTab.w) notionTab.w.dismissNotionSession(card.itemId)
+                                            notionTab.clearDraft(card.cardItemId)
+                                            if (!notionTab.w) return
+                                            if (model.syncStatus === "error") {
+                                                notionTab.w.discardNotionSession(card.cardItemId)
+                                            } else {
+                                                notionTab.w.dismissNotionSession(card.cardItemId)
+                                            }
                                         }
                                     }
 
                                     PanelToolTip {
                                         visible: dismissMouse.containsMouse
-                                        text: "Dismiss (fill in Notion later)"
+                                        text: model.syncStatus === "error"
+                                            ? "Discard failed item"
+                                            : "Dismiss (fill in Notion later)"
                                     }
                                 }
                             }
@@ -419,11 +513,12 @@ Flickable {
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
                                 maximumLength: 500
-                                onTextEdited: notionTab.setDraft(card.itemId, text, card.selectedConfidence)
+                                onTextEdited: notionTab.setDraft(card.cardItemId, text, card.selectedConfidence)
                                 onAccepted: card.submitCard()
                                 Keys.onEscapePressed: function(event) {
                                     event.accepted = true
                                     focus = false
+                                    notionTab.releaseInputFocus()
                                 }
                                 onActiveFocusChanged: {
                                     notionTab.focusedCardFields += activeFocus ? 1 : -1
@@ -477,7 +572,7 @@ Flickable {
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: {
                                                 card.selectedConfidence = (card.selectedConfidence === modelData.name) ? "" : modelData.name
-                                                notionTab.setDraft(card.itemId, cardDescField.text, card.selectedConfidence)
+                                                notionTab.setDraft(card.cardItemId, cardDescField.text, card.selectedConfidence)
                                             }
                                         }
                                     }
@@ -515,10 +610,11 @@ Flickable {
 
                             // Inline error line if sync failed
                             Text {
-                                visible: modelData.syncStatus === "error" && Boolean(modelData.lastError)
+                                visible: model.syncStatus === "error" && Boolean(model.lastError)
                                 width: parent.width
                                 wrapMode: Text.WordWrap
-                                text: modelData.lastError || ""
+                                textFormat: Text.PlainText
+                                text: model.lastError || ""
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption * 0.88
                                 color: "#ef4444"
@@ -548,6 +644,7 @@ Flickable {
                         Text {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
                             text: notionTab.backgroundSyncItems.length + " saved session"
                                 + (notionTab.backgroundSyncItems.length === 1 ? "" : "s")
                                 + " waiting to sync"
@@ -557,6 +654,33 @@ Flickable {
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption * 0.92
                             color: notionTab.fg
+                        }
+
+                        Rectangle {
+                            visible: notionTab.hasBackgroundErrors
+                            implicitWidth: Style.space(52)
+                            implicitHeight: Style.space(22)
+                            radius: Style.space(5)
+                            color: discardBgMouse.containsMouse ? Qt.rgba(0.94, 0.27, 0.27, 0.22) : notionTab.surface
+                            border.width: 1
+                            border.color: Qt.rgba(0.94, 0.27, 0.27, 0.45)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Discard"
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.9
+                                font.bold: true
+                                color: "#ef4444"
+                            }
+
+                            MouseArea {
+                                id: discardBgMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (notionTab.w) notionTab.w.clearFailedNotionSessions()
+                            }
                         }
 
                         Rectangle {
@@ -626,6 +750,7 @@ Flickable {
                         visible: Boolean(notionTab.w && notionTab.w.notionConfigured)
                         Layout.fillWidth: true
                         elide: Text.ElideRight
+                        textFormat: Text.PlainText
                         text: (notionTab.w && notionTab.w.notionSchema && notionTab.w.notionSchema.dbTitle)
                             ? ("· " + notionTab.w.notionSchema.dbTitle)
                             : "· Configured"
@@ -679,26 +804,47 @@ Flickable {
                         width: parent.width
                         spacing: Style.space(8)
 
-                        // Auto-log toggle pill
+                        // Notion Sync toggle pill
                         Rectangle {
+                            id: syncTogglePill
                             readonly property bool on: Boolean(notionTab.w && notionTab.w.notionEnabled)
+                            property real pulseGlow: 0
                             implicitWidth: autoLogTxt.implicitWidth + Style.space(18)
                             implicitHeight: Style.space(26)
                             radius: Style.space(6)
                             color: on
                                 ? Qt.rgba(0.06, 0.73, 0.51, 0.18)
-                                : (autoLogMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface)
-                            border.width: 1
-                            border.color: on ? Qt.rgba(0.06, 0.73, 0.51, 0.55) : notionTab.hairline
+                                : (pulseGlow > 0
+                                    ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.08 + 0.24 * pulseGlow)
+                                    : (autoLogMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface))
+                            border.width: pulseGlow > 0.1 ? 1.5 : 1
+                            border.color: on
+                                ? Qt.rgba(0.06, 0.73, 0.51, 0.55)
+                                : (pulseGlow > 0
+                                    ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35 + 0.65 * pulseGlow)
+                                    : notionTab.hairline)
+
+                            SequentialAnimation {
+                                id: syncPulseAnim
+                                loops: 2
+                                ParallelAnimation {
+                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic }
+                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.0; to: 1.05; duration: 320; easing.type: Easing.OutCubic }
+                                }
+                                ParallelAnimation {
+                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 1; to: 0; duration: 340; easing.type: Easing.InOutSine }
+                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.05; to: 1.0; duration: 340; easing.type: Easing.InOutSine }
+                                }
+                            }
 
                             Text {
                                 id: autoLogTxt
                                 anchors.centerIn: parent
-                                text: parent.on ? "Auto-log: ON" : "Auto-log: OFF"
+                                text: parent.on ? "Notion Sync: ON" : "Notion Sync: OFF"
                                 font.family: Style.font.family
-                                font.pixelSize: Style.font.caption * 0.95
+                                font.pixelSize: Style.font.bodySmall
                                 font.bold: true
-                                color: parent.on ? "#10b981" : notionTab.dim
+                                color: parent.on ? "#10b981" : (syncTogglePill.pulseGlow > 0.25 ? Commons.Color.accent : notionTab.dim)
                             }
 
                             MouseArea {
@@ -708,6 +854,7 @@ Flickable {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (!notionTab.w) return
+                                    notionTab.stopSyncPulse()
                                     notionTab.commitCredentials()
                                     notionTab.w.saveNotionConfig({ enabled: !notionTab.w.notionEnabled })
                                     if (notionTab.w.notionEnabled) notionTab.w.syncNotionQueue()
@@ -720,87 +867,30 @@ Flickable {
                         Text {
                             text: "Min:"
                             font.family: Style.font.family
-                            font.pixelSize: Style.font.caption * 0.95
+                            font.pixelSize: Style.font.bodySmall
                             color: notionTab.dim
                         }
 
                         // Compact min-minutes stepper
-                        Row {
-                            spacing: Style.space(3)
-
-                            Rectangle {
-                                width: Style.space(24)
-                                height: Style.space(24)
-                                radius: Style.space(5)
-                                color: minMinusMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface
-                                border.width: 1
-                                border.color: notionTab.hairline
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "−"
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.bodySmall
-                                    font.bold: true
-                                    color: notionTab.fg
-                                }
-                                MouseArea {
-                                    id: minMinusMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        if (!notionTab.w) return
-                                        var cur = notionTab.w.notionMinMinutes
-                                        var next = cur > 10 ? cur - 5 : Math.max(1, cur - 1)
-                                        notionTab.w.saveNotionConfig({ minMinutes: next })
-                                    }
-                                }
+                        ValueStepper {
+                            buttonSize: Style.space(24)
+                            valueWidth: Style.space(44)
+                            fg: notionTab.fg
+                            surface: notionTab.surface
+                            surfaceHover: notionTab.surfaceHover
+                            hairline: notionTab.hairline
+                            displayText: (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m"
+                            onDecremented: {
+                                if (!notionTab.w) return
+                                var cur = notionTab.w.notionMinMinutes
+                                var next = cur > 10 ? cur - 5 : Math.max(1, cur - 1)
+                                notionTab.w.saveNotionConfig({ minMinutes: next })
                             }
-
-                            Rectangle {
-                                width: Style.space(44)
-                                height: Style.space(24)
-                                radius: Style.space(5)
-                                color: notionTab.surface
-                                border.width: 1
-                                border.color: notionTab.hairline
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m"
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.caption * 0.95
-                                    font.bold: true
-                                    color: Commons.Color.accent
-                                }
-                            }
-
-                            Rectangle {
-                                width: Style.space(24)
-                                height: Style.space(24)
-                                radius: Style.space(5)
-                                color: minPlusMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface
-                                border.width: 1
-                                border.color: notionTab.hairline
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "+"
-                                    font.family: Style.font.family
-                                    font.pixelSize: Style.font.bodySmall
-                                    font.bold: true
-                                    color: notionTab.fg
-                                }
-                                MouseArea {
-                                    id: minPlusMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        if (!notionTab.w) return
-                                        var cur = notionTab.w.notionMinMinutes
-                                        var next = cur < 10 ? cur + 1 : Math.min(180, cur + 5)
-                                        notionTab.w.saveNotionConfig({ minMinutes: next })
-                                    }
-                                }
+                            onIncremented: {
+                                if (!notionTab.w) return
+                                var cur = notionTab.w.notionMinMinutes
+                                var next = cur < 10 ? cur + 1 : Math.min(180, cur + 5)
+                                notionTab.w.saveNotionConfig({ minMinutes: next })
                             }
                         }
                     }
@@ -813,7 +903,7 @@ Flickable {
                         Text {
                             text: "Integration Token"
                             font.family: Style.font.family
-                            font.pixelSize: Style.font.caption * 0.92
+                            font.pixelSize: Style.font.bodySmall
                             color: notionTab.dim
                         }
 
@@ -835,6 +925,7 @@ Flickable {
                                 Keys.onEscapePressed: function(event) {
                                     event.accepted = true
                                     focus = false
+                                    notionTab.releaseInputFocus()
                                 }
                             }
 
@@ -880,7 +971,7 @@ Flickable {
                             Text {
                                 text: "Page or Database Link / ID"
                                 font.family: Style.font.family
-                                font.pixelSize: Style.font.caption * 0.92
+                                font.pixelSize: Style.font.bodySmall
                                 color: notionTab.dim
                             }
                             Item { Layout.fillWidth: true }
@@ -889,7 +980,7 @@ Flickable {
                                 readonly property bool validId: Notion.extractDatabaseId(dbField.text).length > 0
                                 text: validId ? "✓ Valid ID" : "Invalid link/ID"
                                 font.family: Style.font.family
-                                font.pixelSize: Style.font.caption * 0.86
+                                font.pixelSize: Style.font.caption
                                 color: validId ? "#10b981" : "#ef4444"
                             }
                         }
@@ -907,6 +998,7 @@ Flickable {
                             Keys.onEscapePressed: function(event) {
                                 event.accepted = true
                                 focus = false
+                                notionTab.releaseInputFocus()
                             }
                         }
                     }
@@ -977,9 +1069,6 @@ Flickable {
                                 onClicked: {
                                     if (parent.disabled || !notionTab.w) return
                                     notionTab.commitCredentials()
-                                    if (!notionTab.w.notionEnabled) {
-                                        notionTab.w.saveNotionConfig({ enabled: true })
-                                    }
                                     notionTab.w.setupNotionColumns()
                                 }
                             }
@@ -996,9 +1085,10 @@ Flickable {
                         visible: Boolean(notionTab.w && notionTab.w.notionStatusMessage)
                         width: parent.width
                         wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
                         text: notionTab.w ? notionTab.w.notionStatusMessage : ""
                         font.family: Style.font.family
-                        font.pixelSize: Style.font.caption * 0.94
+                        font.pixelSize: Style.font.bodySmall
                         color: (notionTab.w && notionTab.w.notionStatusIsError) ? "#ef4444" : "#10b981"
                     }
 
@@ -1006,7 +1096,7 @@ Flickable {
                     Text {
                         text: notionTab.showColumnOverrides ? "▾ Hide column name overrides" : "▸ Customize column names"
                         font.family: Style.font.family
-                        font.pixelSize: Style.font.caption * 0.9
+                        font.pixelSize: Style.font.bodySmall
                         color: colOvLinkMouse.containsMouse ? Commons.Color.accent : notionTab.dim
 
                         MouseArea {
@@ -1059,6 +1149,7 @@ Flickable {
                                     Keys.onEscapePressed: function(event) {
                                         event.accepted = true
                                         focus = false
+                                        notionTab.releaseInputFocus()
                                     }
                                     onActiveFocusChanged: {
                                         notionTab.focusedColumnFields += activeFocus ? 1 : -1

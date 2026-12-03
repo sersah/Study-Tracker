@@ -36,8 +36,19 @@ function formatDurationHuman(total) {
 
 function formatHoursDecimal(total) {
     if (!total || total <= 0) return "0.0 hrs";
+    if (total < 360) {
+        return Math.max(1, Math.round(total / 60)) + " min";
+    }
     var h = (total / 3600).toFixed(1);
     return h + (h === "1.0" ? " hr" : " hrs");
+}
+
+function formatHoursShort(total) {
+    if (!total || total <= 0) return "0.0h";
+    if (total < 360) {
+        return Math.max(1, Math.round(total / 60)) + "m";
+    }
+    return (total / 3600).toFixed(1) + "h";
 }
 
 var TAG_COLORS = [
@@ -79,15 +90,16 @@ function tagColor(tagName, customMap) {
     var tag = String(tagName || "").trim();
     if (!tag) return TAG_COLORS[0];
     var lower = tag.toLowerCase();
+    var hasOwn = Object.prototype.hasOwnProperty;
     if (customMap && typeof customMap === "object") {
-        if (customMap[tag]) return customMap[tag];
+        if (hasOwn.call(customMap, tag) && customMap[tag]) return customMap[tag];
         for (var k in customMap) {
-            if (k.toLowerCase() === lower && customMap[k]) return customMap[k];
+            if (hasOwn.call(customMap, k) && k.toLowerCase() === lower && customMap[k]) return customMap[k];
         }
     }
-    if (DEFAULT_TAG_COLORS[tag]) return DEFAULT_TAG_COLORS[tag];
+    if (hasOwn.call(DEFAULT_TAG_COLORS, tag) && DEFAULT_TAG_COLORS[tag]) return DEFAULT_TAG_COLORS[tag];
     for (var dk in DEFAULT_TAG_COLORS) {
-        if (dk.toLowerCase() === lower) return DEFAULT_TAG_COLORS[dk];
+        if (hasOwn.call(DEFAULT_TAG_COLORS, dk) && dk.toLowerCase() === lower) return DEFAULT_TAG_COLORS[dk];
     }
     var hash = 0;
     for (var i = 0; i < lower.length; i++) {
@@ -143,7 +155,7 @@ function hexToRgb(hex) {
     if (hex.length === 3) {
         hex = hex.charAt(0) + hex.charAt(0) + hex.charAt(1) + hex.charAt(1) + hex.charAt(2) + hex.charAt(2);
     }
-    if (hex.length !== 6) return null;
+    if (hex.length !== 6 || !/^[0-9a-fA-F]{6}$/.test(hex)) return null;
     var num = parseInt(hex, 16);
     if (isNaN(num)) return null;
     return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
@@ -241,7 +253,8 @@ function splitSessionRecords(durationSeconds, endDate, tag, mode) {
         var segStartMs = Math.max(startMs, dayStartMs);
         var segSec = Math.round((curEndMs - segStartMs) / 1000);
         if (segSec > 0) {
-            var tsDate = (idx === 0) ? new Date(curEndMs) : new Date(curEndMs - 1);
+            var endCandidate = new Date(curEndMs);
+            var tsDate = (idx === 0 && dateKey(endCandidate) === dateKey(curDate)) ? endCandidate : curDate;
             if (records.length > 0 && segSec > records[maxIdx].duration) {
                 maxIdx = records.length;
             }
@@ -276,7 +289,7 @@ function findPrimarySegment(historyList, i) {
 
 function aggregateTagStats(history, scope) {
     var historyList = Array.isArray(history) ? history : [];
-    var tagMap = {};
+    var tagMap = Object.create(null);
     var matchesScope = makeScopeMatcher(scope);
 
     var grandTotalSeconds = 0;
@@ -371,7 +384,7 @@ function calculateSessionQuality(history, scope) {
                 label: "Deep",
                 subLabel: "≥ 50m",
                 seconds: deepSec,
-                hoursText: (deepSec / 3600).toFixed(1) + "h",
+                hoursText: formatHoursShort(deepSec),
                 count: deepCount,
                 percent: deepPct
             },
@@ -380,7 +393,7 @@ function calculateSessionQuality(history, scope) {
                 label: "Focused",
                 subLabel: "25–50m",
                 seconds: focusedSec,
-                hoursText: (focusedSec / 3600).toFixed(1) + "h",
+                hoursText: formatHoursShort(focusedSec),
                 count: focusedCount,
                 percent: focusedPct
             },
@@ -389,7 +402,7 @@ function calculateSessionQuality(history, scope) {
                 label: "Shallow",
                 subLabel: "< 25m",
                 seconds: shallowSec,
-                hoursText: (shallowSec / 3600).toFixed(1) + "h",
+                hoursText: formatHoursShort(shallowSec),
                 count: shallowCount,
                 percent: shallowPct
             }
@@ -525,8 +538,32 @@ function sessionBlocksCount(durationSeconds, blockMinutes) {
     return Math.floor((dur + graceSec) / blockSec);
 }
 
-function calculateConsistency(history, liveSessionSeconds, config) {
+function buildConsistencyDayMap(history, blockPreset, nowDate) {
     var historyList = Array.isArray(history) ? history : [];
+    var bMin = blockPresetMinutes(blockPreset || "deepWork");
+    var now = (nowDate && !isNaN(new Date(nowDate).getTime())) ? new Date(nowDate) : new Date();
+    var cutoffMs = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 373).getTime();
+    var dayMap = Object.create(null);
+
+    for (var i = 0; i < historyList.length; i++) {
+        var sess = historyList[i];
+        if (!sess || !sess.duration || !sess.timestamp) continue;
+        var tsMs = Date.parse(sess.timestamp);
+        if (isNaN(tsMs) || tsMs < cutoffMs) continue;
+        var k = dateKey(new Date(tsMs));
+        var dObj = dayMap[k];
+        if (!dObj) {
+            dObj = { seconds: 0, blocks: 0 };
+            dayMap[k] = dObj;
+        }
+        dObj.seconds += sess.duration;
+        var bDur = (typeof sess.fullDuration === "number") ? sess.fullDuration : sess.duration;
+        dObj.blocks += sessionBlocksCount(bDur, bMin);
+    }
+    return dayMap;
+}
+
+function calculateConsistency(history, liveSessionSeconds, config, prebuiltDayMap) {
     var cfg = config || {};
     var goalMode = cfg.goalMode === "blocks" ? "blocks" : "hours";
     var targetHours = (typeof cfg.targetHours === "number" && cfg.targetHours >= 0.5) ? cfg.targetHours : 4.0;
@@ -536,27 +573,24 @@ function calculateConsistency(history, liveSessionSeconds, config) {
     var bMin = blockPresetMinutes(blockPreset);
     var blockSec = bMin * 60;
 
-    var dayMap = {};
-    function ensureDay(k) {
-        if (!dayMap[k]) {
-            dayMap[k] = { seconds: 0, blocks: 0 };
-        }
-        return dayMap[k];
-    }
-
-    for (var i = 0; i < historyList.length; i++) {
-        var sess = historyList[i];
-        if (!sess || !sess.duration || !sess.timestamp) continue;
-        var k = dateKey(new Date(sess.timestamp));
-        var dObj = ensureDay(k);
-        dObj.seconds += sess.duration;
-        var bDur = (typeof sess.fullDuration === "number") ? sess.fullDuration : sess.duration;
-        dObj.blocks += sessionBlocksCount(bDur, bMin);
-    }
-
     var now = (cfg.now && !isNaN(new Date(cfg.now).getTime())) ? new Date(cfg.now) : new Date();
     var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     var todayKey = dateKey(today);
+
+    var baseMap = (prebuiltDayMap && typeof prebuiltDayMap === "object")
+        ? prebuiltDayMap
+        : buildConsistencyDayMap(history, blockPreset, now);
+    var liveMap = Object.create(null);
+
+    function getDay(k) {
+        var base = baseMap[k];
+        var live = liveMap[k];
+        if (!base && !live) return null;
+        return {
+            seconds: (base ? base.seconds : 0) + (live ? live.seconds : 0),
+            blocks: (base ? base.blocks : 0) + (live ? live.blocks : 0)
+        };
+    }
 
     var liveSec = Math.max(0, Math.floor(liveSessionSeconds || 0));
     var todayLiveSec = 0;
@@ -566,7 +600,11 @@ function calculateConsistency(history, liveSessionSeconds, config) {
         for (var ls = 0; ls < liveSegs.length; ls++) {
             var seg = liveSegs[ls];
             var segKey = dateKey(new Date(seg.timestamp));
-            var lObj = ensureDay(segKey);
+            var lObj = liveMap[segKey];
+            if (!lObj) {
+                lObj = { seconds: 0, blocks: 0 };
+                liveMap[segKey] = lObj;
+            }
             lObj.seconds += seg.duration;
             var lbDur = (typeof seg.fullDuration === "number") ? seg.fullDuration : seg.duration;
             lObj.blocks += sessionBlocksCount(lbDur, bMin);
@@ -579,7 +617,7 @@ function calculateConsistency(history, liveSessionSeconds, config) {
 
     var targetSec = Math.round(targetHours * 3600);
     function isDayMet(k) {
-        var dObj = dayMap[k];
+        var dObj = getDay(k);
         if (!dObj) return false;
         if (goalMode === "blocks") {
             return dObj.blocks >= targetBlocks;
@@ -594,7 +632,7 @@ function calculateConsistency(history, liveSessionSeconds, config) {
         : ("🎯 " + tgtHoursClean + "h");
 
     // Today progress ratio (used for Today's tile percentage)
-    var todayData = dayMap[todayKey] || { seconds: 0, blocks: 0 };
+    var todayData = getDay(todayKey) || { seconds: 0, blocks: 0 };
     var todayProgressRatio = 0;
     if (goalMode === "blocks") {
         var completedLiveBlocks = sessionBlocksCount(todayLiveFullSec, bMin);
@@ -616,7 +654,7 @@ function calculateConsistency(history, liveSessionSeconds, config) {
     for (var w = 0; w < 7; w++) {
         var cellDate = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + w);
         var cKey = dateKey(cellDate);
-        var dEntry = dayMap[cKey] || { seconds: 0, blocks: 0 };
+        var dEntry = getDay(cKey) || { seconds: 0, blocks: 0 };
         var isWeekend = (w >= 5);
         var isRestDay = !weekendsEnabled && isWeekend;
         var isFuture = cellDate.getTime() > today.getTime();
@@ -635,7 +673,7 @@ function calculateConsistency(history, liveSessionSeconds, config) {
                     ? Math.min(1, dEntry.blocks / Math.max(1, targetBlocks))
                     : Math.min(1, dEntry.seconds / Math.max(1, targetSec)));
         }
-        var cellPct = Math.round(cellRatio * 100);
+        var cellPct = met ? 100 : Math.min(99, Math.floor(cellRatio * 100));
 
         var statusText = "—";
         if (isRestDay) {
@@ -646,9 +684,17 @@ function calculateConsistency(history, liveSessionSeconds, config) {
             statusText = cellPct + "%";
         }
 
-        var bottomText = goalMode === "blocks"
-            ? (dEntry.blocks + "/" + targetBlocks)
-            : ((dEntry.seconds / 3600).toFixed(1) + "h");
+        var bottomText;
+        if (goalMode === "blocks") {
+            bottomText = dEntry.blocks + "/" + targetBlocks;
+        } else if (dEntry.seconds > 0 && dEntry.seconds < 360) {
+            bottomText = formatHoursShort(dEntry.seconds);
+        } else if (!met && dEntry.seconds > 0 && dEntry.seconds < targetSec) {
+            var flooredHrs = Math.min(targetHours - 0.1, Math.floor(dEntry.seconds / 360) / 10);
+            bottomText = Math.max(0.1, flooredHrs).toFixed(1) + "h";
+        } else {
+            bottomText = formatHoursShort(dEntry.seconds);
+        }
 
         weekDays.push({
             dayIndex: w,
