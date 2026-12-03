@@ -43,6 +43,7 @@ BarWidget {
     property bool notionSyncInFlight: false
     property string notionStatusMessage: ""
     property bool notionStatusIsError: false
+    signal notionSetupSucceeded()
 
     readonly property bool notionConfigured: root.notionToken.trim().length > 0 && root.notionDatabaseId.trim().length > 0
     readonly property int notionUnannotatedCount: {
@@ -338,7 +339,12 @@ BarWidget {
             || (typeof updates.databaseInput === "string" && updates.databaseInput.trim().length > 0)) {
             root.notionConfigReady = true
         }
-        if (typeof updates.enabled === "boolean") root.notionEnabled = updates.enabled
+        if (typeof updates.enabled === "boolean") {
+            root.notionEnabled = updates.enabled
+            if (root.notionEnabled && root.notionStatusMessage) {
+                root.notionStatusMessage = root.notionStatusMessage.replace(" Turn on Notion Sync above to start logging.", "")
+            }
+        }
         if (typeof updates.token === "string") root.notionToken = updates.token.trim()
         if (typeof updates.databaseInput === "string") {
             root.notionDatabaseInput = updates.databaseInput.trim()
@@ -521,6 +527,7 @@ BarWidget {
             } else {
                 root.notionStatusIsError = false
                 root.notionStatusMessage = "Connected to \"" + inspected.dbTitle + "\" — all 6 columns ready."
+                    + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
             }
         })
     }
@@ -557,6 +564,8 @@ BarWidget {
                         var created = root.applyInspectedSchema(cData)
                         root.notionStatusIsError = false
                         root.notionStatusMessage = "Created \"" + created.dbTitle + "\" database with all 6 columns!"
+                            + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
+                        root.notionSetupSucceeded()
                         // Best-effort onboarding tip right below the inline database
                         root.notionRequest("PATCH", "/blocks/" + parentPageId + "/children", Notion.buildTipCalloutPayload(), function() {})
                     })
@@ -572,6 +581,8 @@ BarWidget {
                 root.notionBusy = false
                 root.notionStatusIsError = false
                 root.notionStatusMessage = "All 6 columns already exist in \"" + inspected.dbTitle + "\"."
+                    + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
+                root.notionSetupSucceeded()
                 return
             }
             root.notionStatusMessage = "Adding " + inspected.missingNames.join(", ") + "…"
@@ -585,6 +596,8 @@ BarWidget {
                 var after = root.applyInspectedSchema(pData)
                 root.notionStatusIsError = false
                 root.notionStatusMessage = "Ready! Added " + inspected.missingNames.length + " column(s) to \"" + after.dbTitle + "\"."
+                    + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
+                root.notionSetupSucceeded()
             })
         })
     }

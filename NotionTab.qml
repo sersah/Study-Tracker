@@ -31,7 +31,14 @@ Flickable {
             showToken = false
             focusedCardFields = 0
             focusedColumnFields = 0
+            stopSyncPulse()
         }
+    }
+
+    function stopSyncPulse() {
+        syncPulseAnim.stop()
+        syncTogglePill.pulseGlow = 0
+        syncTogglePill.scale = 1
     }
 
     function releaseInputFocus() {
@@ -163,6 +170,14 @@ Flickable {
         function onNotionTokenChanged() { notionTab.syncFieldsFromWidget() }
         function onNotionDatabaseInputChanged() { notionTab.syncFieldsFromWidget() }
         function onNotionQueueChanged() { notionTab.syncUnannotatedModel() }
+        function onNotionEnabledChanged() {
+            if (notionTab.w && notionTab.w.notionEnabled) notionTab.stopSyncPulse()
+        }
+        function onNotionSetupSucceeded() {
+            if (notionTab.w && !notionTab.w.notionEnabled && notionTab.setupExpanded && notionTab.visible) {
+                syncPulseAnim.restart()
+            }
+        }
         function onNotionConfigReadyChanged() {
             if (notionTab.w && notionTab.w.notionConfigReady) {
                 notionTab.syncFieldsFromWidget()
@@ -176,6 +191,7 @@ Flickable {
         function onOpenedChanged() {
             if (notionTab.panel && !notionTab.panel.opened) {
                 notionTab.showToken = false
+                notionTab.stopSyncPulse()
             }
         }
     }
@@ -307,9 +323,9 @@ Flickable {
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: !(notionTab.w && notionTab.w.notionConfigured)
-                        ? "Connect your Notion database below to auto-log study sessions and add notes & confidence here."
+                        ? "Connect your Notion database below to log study sessions and add notes & confidence here."
                         : (!(notionTab.w && notionTab.w.notionEnabled)
-                            ? "Auto-log is paused. Turn it on in Notion Setup below to log sessions automatically."
+                            ? "Notion Sync is off. Turn it on in Notion Setup below to start logging sessions."
                             : ("All caught up. Completed Pomodoros and sessions ≥ " + (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m will appear here."))
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
@@ -788,26 +804,47 @@ Flickable {
                         width: parent.width
                         spacing: Style.space(8)
 
-                        // Auto-log toggle pill
+                        // Notion Sync toggle pill
                         Rectangle {
+                            id: syncTogglePill
                             readonly property bool on: Boolean(notionTab.w && notionTab.w.notionEnabled)
+                            property real pulseGlow: 0
                             implicitWidth: autoLogTxt.implicitWidth + Style.space(18)
                             implicitHeight: Style.space(26)
                             radius: Style.space(6)
                             color: on
                                 ? Qt.rgba(0.06, 0.73, 0.51, 0.18)
-                                : (autoLogMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface)
-                            border.width: 1
-                            border.color: on ? Qt.rgba(0.06, 0.73, 0.51, 0.55) : notionTab.hairline
+                                : (pulseGlow > 0
+                                    ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.08 + 0.24 * pulseGlow)
+                                    : (autoLogMouse.containsMouse ? notionTab.surfaceHover : notionTab.surface))
+                            border.width: pulseGlow > 0.1 ? 1.5 : 1
+                            border.color: on
+                                ? Qt.rgba(0.06, 0.73, 0.51, 0.55)
+                                : (pulseGlow > 0
+                                    ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.35 + 0.65 * pulseGlow)
+                                    : notionTab.hairline)
+
+                            SequentialAnimation {
+                                id: syncPulseAnim
+                                loops: 2
+                                ParallelAnimation {
+                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic }
+                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.0; to: 1.05; duration: 320; easing.type: Easing.OutCubic }
+                                }
+                                ParallelAnimation {
+                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 1; to: 0; duration: 340; easing.type: Easing.InOutSine }
+                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.05; to: 1.0; duration: 340; easing.type: Easing.InOutSine }
+                                }
+                            }
 
                             Text {
                                 id: autoLogTxt
                                 anchors.centerIn: parent
-                                text: parent.on ? "Auto-log: ON" : "Auto-log: OFF"
+                                text: parent.on ? "Notion Sync: ON" : "Notion Sync: OFF"
                                 font.family: Style.font.family
-                                font.pixelSize: Style.font.caption * 0.95
+                                font.pixelSize: Style.font.bodySmall
                                 font.bold: true
-                                color: parent.on ? "#10b981" : notionTab.dim
+                                color: parent.on ? "#10b981" : (syncTogglePill.pulseGlow > 0.25 ? Commons.Color.accent : notionTab.dim)
                             }
 
                             MouseArea {
@@ -817,6 +854,7 @@ Flickable {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (!notionTab.w) return
+                                    notionTab.stopSyncPulse()
                                     notionTab.commitCredentials()
                                     notionTab.w.saveNotionConfig({ enabled: !notionTab.w.notionEnabled })
                                     if (notionTab.w.notionEnabled) notionTab.w.syncNotionQueue()
@@ -829,7 +867,7 @@ Flickable {
                         Text {
                             text: "Min:"
                             font.family: Style.font.family
-                            font.pixelSize: Style.font.caption * 0.95
+                            font.pixelSize: Style.font.bodySmall
                             color: notionTab.dim
                         }
 
@@ -865,7 +903,7 @@ Flickable {
                         Text {
                             text: "Integration Token"
                             font.family: Style.font.family
-                            font.pixelSize: Style.font.caption * 0.92
+                            font.pixelSize: Style.font.bodySmall
                             color: notionTab.dim
                         }
 
@@ -933,7 +971,7 @@ Flickable {
                             Text {
                                 text: "Page or Database Link / ID"
                                 font.family: Style.font.family
-                                font.pixelSize: Style.font.caption * 0.92
+                                font.pixelSize: Style.font.bodySmall
                                 color: notionTab.dim
                             }
                             Item { Layout.fillWidth: true }
@@ -942,7 +980,7 @@ Flickable {
                                 readonly property bool validId: Notion.extractDatabaseId(dbField.text).length > 0
                                 text: validId ? "✓ Valid ID" : "Invalid link/ID"
                                 font.family: Style.font.family
-                                font.pixelSize: Style.font.caption * 0.86
+                                font.pixelSize: Style.font.caption
                                 color: validId ? "#10b981" : "#ef4444"
                             }
                         }
@@ -1050,7 +1088,7 @@ Flickable {
                         textFormat: Text.PlainText
                         text: notionTab.w ? notionTab.w.notionStatusMessage : ""
                         font.family: Style.font.family
-                        font.pixelSize: Style.font.caption * 0.94
+                        font.pixelSize: Style.font.bodySmall
                         color: (notionTab.w && notionTab.w.notionStatusIsError) ? "#ef4444" : "#10b981"
                     }
 
@@ -1058,7 +1096,7 @@ Flickable {
                     Text {
                         text: notionTab.showColumnOverrides ? "▾ Hide column name overrides" : "▸ Customize column names"
                         font.family: Style.font.family
-                        font.pixelSize: Style.font.caption * 0.9
+                        font.pixelSize: Style.font.bodySmall
                         color: colOvLinkMouse.containsMouse ? Commons.Color.accent : notionTab.dim
 
                         MouseArea {
