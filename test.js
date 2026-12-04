@@ -574,4 +574,74 @@ assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-aaa").id, item
 assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-bbb").id, itemDbB.id);
 assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-ccc"), null);
 
+// 14. Setup target binding & fresh consent on replacement DB (BarWidget.qml)
+const initialTarget = { runId: 1, generation: 2, databaseId: "db-aaa", token: "ntn_tok1" };
+assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 2, databaseId: "db-aaa", token: " ntn_tok1 " }), true);
+assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 2, databaseId: "db-bbb", token: "ntn_tok1" }), false);
+assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 2, databaseId: "db-aaa", token: "ntn_tok2" }), false);
+assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 3, databaseId: "db-aaa", token: "ntn_tok1" }), false);
+assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 2, generation: 2, databaseId: "db-aaa", token: "ntn_tok1" }), false);
+
+const setupFnMatch = barQml.match(/function setupNotionColumns\(\) \{[\s\S]*?\n    \}\n\n    Timer \{/);
+assert.ok(setupFnMatch, "setupNotionColumns found in BarWidget.qml");
+const setupFnSrc = setupFnMatch[0];
+assert.ok(setupFnSrc.includes('"/databases/" + bound.databaseId'), "setupNotionColumns binds GET/PATCH to bound.databaseId");
+assert.ok(!setupFnSrc.includes('"/databases/" + root.notionDatabaseId'), "setupNotionColumns never uses live root.notionDatabaseId in API paths");
+assert.ok(!setupFnSrc.includes("createDatabaseInPage(root.notionDatabaseId"), "setupNotionColumns never uses live root.notionDatabaseId for page create");
+assert.ok(setupFnSrc.includes("root.notionEnabled = false"), "setupNotionColumns clears sync consent before switching to a newly created or replacement DB");
+
+// 15. Bounded clipboard paste helpers & shell pipeline limits (NotionTab.qml)
+assert.deepStrictEqual(Object.assign({}, Notion.boundedPasteByteLimit(500, 0, 500)), { room: 0, maxBytes: 0 });
+assert.deepStrictEqual(Object.assign({}, Notion.boundedPasteByteLimit(500, 10, 500)), { room: 10, maxBytes: 104 });
+assert.strictEqual(Notion.boundedPasteByteLimit(0, 0, 1024).maxBytes, 4160);
+assert.strictEqual(Notion.boundedPasteByteLimit(0, 0, 50000).maxBytes, 8192);
+
+const hugePaste = "x".repeat(10000);
+const pastedToken = Notion.applyBoundedPaste("", 0, 0, hugePaste, 256);
+assert.strictEqual(pastedToken.text.length, 256);
+assert.strictEqual(pastedToken.cursorPosition, 256);
+
+const replacedSel = Notion.applyBoundedPaste("hello world", 6, 11, "line1\r\nline2\0!", 20);
+assert.strictEqual(replacedSel.text, "hello line1 line2!");
+assert.strictEqual(replacedSel.cursorPosition, 18);
+
+// Truncating mid-emoji avoids an unpaired UTF-16 high surrogate; trailing U+FFFD is trimmed
+const emojiClip = Notion.applyBoundedPaste("", 0, 0, "ab😀cd", 3);
+assert.strictEqual(emojiClip.text, "ab");
+assert.strictEqual(Notion.applyBoundedPaste("", 0, 0, "abc\uFFFD", 10).text, "abc");
+
+// Verify NotionTab.qml clipboard shell pipeline enforces byte cap and timeout on real subprocesses
+const notionTabQml = fs.readFileSync(__dirname + "/NotionTab.qml", "utf8");
+assert.ok(/BoundedTextField\s*\{\s*id:\s*cardDescField[\s\S]*?maximumLength:\s*500/.test(notionTabQml));
+assert.ok(/BoundedTextField\s*\{\s*id:\s*tokenField[\s\S]*?maximumLength:\s*256/.test(notionTabQml));
+assert.ok(/BoundedTextField\s*\{\s*id:\s*dbField[\s\S]*?maximumLength:\s*1024/.test(notionTabQml));
+
+const clipCmdBlock = notionTabQml.match(/readonly property string clipboardReadCmd:\s*([\s\S]*?)\n    property Item pendingPasteField/);
+assert.ok(clipCmdBlock, "clipboardReadCmd found in NotionTab.qml");
+const clipShellCmd = vm.runInNewContext(clipCmdBlock[1]);
+const clipTmp = fs.mkdtempSync(path.join(os.tmpdir(), "study-tracker-clip-"));
+try {
+    const fakeWlPaste = path.join(clipTmp, "wl-paste");
+    // Huge 2 MB stream should be truncated to exact maxBytes without hanging
+    fs.writeFileSync(fakeWlPaste, '#!/bin/sh\nyes "0123456789abcdef" | head -c 2097152\n', { mode: 0o755 });
+    const env = Object.assign({}, process.env, {
+        WAYLAND_DISPLAY: "wayland-test",
+        PATH: clipTmp + ":" + process.env.PATH
+    });
+    const out = execFileSync("timeout", ["-k", "0.5", "1s", "sh", "-c", clipShellCmd, "sh", "clipboard", "256"], { env });
+    assert.strictEqual(out.length, 256);
+
+    // Stalled clipboard owner must be terminated by timeout (exit 124)
+    fs.writeFileSync(fakeWlPaste, "#!/bin/sh\nsleep 10\n", { mode: 0o755 });
+    let timedOutCode = 0;
+    try {
+        execFileSync("timeout", ["-k", "0.2", "0.3s", "sh", "-c", clipShellCmd, "sh", "clipboard", "256"], { env });
+    } catch (e) {
+        timedOutCode = e.status;
+    }
+    assert.strictEqual(timedOutCode, 124);
+} finally {
+    fs.rmSync(clipTmp, { recursive: true, force: true });
+}
+
 console.log("All Model.js and Notion.js tests passed.");

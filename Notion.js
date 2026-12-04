@@ -620,3 +620,51 @@ function parseNotionError(status, responseText) {
     if (status === 404) return "Page or database not found or integration not connected";
     return "Notion API error (HTTP " + status + ")";
 }
+
+function isTargetBound(bound, current) {
+    if (!bound || !current) return false;
+    return bound.runId === current.runId
+        && bound.generation === current.generation
+        && String(bound.databaseId || "") === String(current.databaseId || "")
+        && String(bound.token || "").trim() === String(current.token || "").trim();
+}
+
+function boundedPasteByteLimit(currentLength, selectionLength, maxLength) {
+    var limit = (typeof maxLength === "number" && maxLength > 0) ? Math.floor(maxLength) : 500;
+    var curLen = Math.max(0, Math.floor(currentLength || 0));
+    var selLen = Math.max(0, Math.min(curLen, Math.floor(selectionLength || 0)));
+    var room = Math.max(0, limit - (curLen - selLen));
+    if (room <= 0) return { room: 0, maxBytes: 0 };
+    return {
+        room: room,
+        maxBytes: Math.min(8192, Math.max(64, room * 4 + 64))
+    };
+}
+
+function applyBoundedPaste(currentText, selStart, selEnd, pastedText, maxLength) {
+    var cur = String(currentText || "");
+    var limit = (typeof maxLength === "number" && maxLength > 0) ? Math.floor(maxLength) : 500;
+    var s0 = Math.max(0, Math.min(cur.length, Math.min(selStart, selEnd)));
+    var s1 = Math.max(0, Math.min(cur.length, Math.max(selStart, selEnd)));
+    var room = Math.max(0, limit - (cur.length - (s1 - s0)));
+    var clean = String(pastedText || "")
+        .replace(/\0/g, "")
+        .replace(/\r\n|\r|\n/g, " ");
+    if (clean.length > room) {
+        clean = clean.slice(0, room);
+        // Never leave an unpaired high surrogate at the truncation boundary
+        if (clean.length > 0) {
+            var lastCode = clean.charCodeAt(clean.length - 1);
+            if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
+                clean = clean.slice(0, -1);
+            }
+        }
+    } else if (clean.length > 0 && clean.charCodeAt(clean.length - 1) === 0xFFFD) {
+        clean = clean.slice(0, -1);
+    }
+    return {
+        text: cur.slice(0, s0) + clean + cur.slice(s1),
+        cursorPosition: s0 + clean.length,
+        inserted: clean
+    };
+}

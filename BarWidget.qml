@@ -123,6 +123,8 @@ BarWidget {
     property bool storageReady: false
     property bool notionConfigReady: false
     property bool notionSyncPendingAgain: false
+    property int notionTargetGeneration: 0
+    property int notionActiveRequestId: 0
     property var recoveredPendingSession: null
 
     Process {
@@ -255,11 +257,23 @@ BarWidget {
                 if (content && content.length > 0) {
                     var parsed = JSON.parse(content)
                     if (parsed && typeof parsed === "object") {
+                        var loadedTargetChanged = false
                         if (typeof parsed.enabled === "boolean") root.notionEnabled = parsed.enabled
-                        if (typeof parsed.token === "string") root.notionToken = parsed.token
+                        if (typeof parsed.token === "string") {
+                            if (parsed.token !== root.notionToken) loadedTargetChanged = true
+                            root.notionToken = parsed.token
+                        }
                         if (typeof parsed.databaseInput === "string") root.notionDatabaseInput = parsed.databaseInput
                         var extracted = Notion.extractDatabaseId(parsed.databaseId || parsed.databaseInput || "")
+                        if (extracted !== root.notionDatabaseId) loadedTargetChanged = true
                         root.notionDatabaseId = extracted
+                        if (loadedTargetChanged) {
+                            root.notionTargetGeneration += 1
+                            if (root.notionBusy) {
+                                root.notionBusy = false
+                                root.notionActiveRequestId += 1
+                            }
+                        }
                         if (typeof parsed.minMinutes === "number" && parsed.minMinutes >= 1 && parsed.minMinutes <= 180) {
                             root.notionMinMinutes = Math.round(parsed.minMinutes)
                         }
@@ -345,16 +359,33 @@ BarWidget {
                 root.notionStatusMessage = root.notionStatusMessage.replace(" Turn on Notion Sync above to start logging.", "")
             }
         }
-        if (typeof updates.token === "string") root.notionToken = updates.token.trim()
+        var targetChanged = false
+        if (typeof updates.token === "string") {
+            var nextToken = updates.token.trim()
+            if (nextToken !== root.notionToken) {
+                root.notionToken = nextToken
+                targetChanged = true
+            }
+        }
         if (typeof updates.databaseInput === "string") {
             root.notionDatabaseInput = updates.databaseInput.trim()
             var nextId = Notion.extractDatabaseId(root.notionDatabaseInput)
             if (nextId !== root.notionDatabaseId) {
                 root.notionDatabaseId = nextId
                 root.notionSchema = null
+                targetChanged = true
                 if (typeof updates.enabled !== "boolean") {
                     root.notionEnabled = false
                 }
+            }
+        }
+        if (targetChanged) {
+            root.notionTargetGeneration += 1
+            if (root.notionBusy) {
+                root.notionBusy = false
+                root.notionActiveRequestId += 1
+                root.notionStatusIsError = false
+                root.notionStatusMessage = ""
             }
         }
         if (typeof updates.minMinutes === "number") {
@@ -402,8 +433,8 @@ BarWidget {
         }
     }
 
-    function notionRequest(method, path, bodyObj, callback) {
-        var token = root.notionToken.trim()
+    function notionRequest(method, path, bodyObj, callback, tokenOverride) {
+        var token = (typeof tokenOverride === "string" ? tokenOverride : root.notionToken).trim()
         if (!token) {
             callback(false, 0, null, "Notion integration token is missing")
             return
@@ -482,7 +513,17 @@ BarWidget {
         return inspected
     }
 
+    function notionTargetState(runId) {
+        return {
+            runId: runId,
+            generation: root.notionTargetGeneration,
+            databaseId: root.notionDatabaseId,
+            token: root.notionToken.trim()
+        }
+    }
+
     function testNotionConnection() {
+        if (root.notionBusy) return
         if (!root.notionToken.trim()) {
             root.notionStatusIsError = true
             root.notionStatusMessage = "Paste your Notion integration token first."
@@ -493,13 +534,19 @@ BarWidget {
             root.notionStatusMessage = "Invalid page or database link/ID."
             return
         }
+        var bound = root.notionTargetState(++root.notionActiveRequestId)
+        function isBound() {
+            return Notion.isTargetBound(bound, root.notionTargetState(root.notionActiveRequestId))
+        }
         root.notionBusy = true
         root.notionStatusIsError = false
         root.notionStatusMessage = "Checking connection…"
-        root.notionRequest("GET", "/databases/" + root.notionDatabaseId, null, function(ok, status, data, err) {
+        root.notionRequest("GET", "/databases/" + bound.databaseId, null, function(ok, status, data, err) {
+            if (!isBound()) return
             if (!ok) {
                 if (Notion.isPageNotDatabaseError(status, data, err)) {
-                    root.notionRequest("GET", "/pages/" + root.notionDatabaseId, null, function(pOk, pStatus, pData, pErr) {
+                    root.notionRequest("GET", "/pages/" + bound.databaseId, null, function(pOk, pStatus, pData, pErr) {
+                        if (!isBound()) return
                         root.notionBusy = false
                         if (!pOk) {
                             root.notionStatusIsError = true
@@ -508,7 +555,7 @@ BarWidget {
                         }
                         root.notionStatusIsError = false
                         root.notionStatusMessage = "Connected to page — click Setup Database to create \"Study Tracker\" inside it."
-                    })
+                    }, bound.token)
                     return
                 }
                 root.notionBusy = false
@@ -534,48 +581,62 @@ BarWidget {
                 root.notionStatusMessage = "Connected to \"" + inspected.dbTitle + "\" — all 6 columns ready."
                     + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
             }
-        })
+        }, bound.token)
     }
 
     function setupNotionColumns() {
+        if (root.notionBusy) return
         if (!root.notionConfigured) {
             root.notionStatusIsError = true
             root.notionStatusMessage = "Enter token and page or database link first."
             return
         }
-        function createDatabaseInPage(parentPageId) {
+        var bound = root.notionTargetState(++root.notionActiveRequestId)
+        var boundColumns = Object.assign({}, root.notionColumnNames)
+        function isBound() {
+            return Notion.isTargetBound(bound, root.notionTargetState(root.notionActiveRequestId))
+        }
+        function createDatabaseInPage(parentPageId, isReplacement) {
+            if (!isBound()) return
             root.notionStatusMessage = "Creating \"Study Tracker\" database in page…"
             var createBody = Notion.buildCreateDatabasePayload(
                 parentPageId,
-                root.notionColumnNames,
+                boundColumns,
                 root.recentTags,
                 function(tag) { return Model.tagColor(tag, root.tagColors) }
             )
             root.notionRequest("POST", "/databases", createBody, function(cOk, cStatus, cData, cErr) {
+                if (!isBound()) return
                 root.notionBusy = false
                 if (!cOk || !cData || !cData.id) {
                     root.notionStatusIsError = true
                     root.notionStatusMessage = cErr || "Failed to create database"
                     return
                 }
-                root.notionDatabaseId = cData.id
-                root.notionDatabaseInput = cData.url || cData.id
+                var newDbId = Notion.extractDatabaseId(cData.id) || String(cData.id)
+                // Require fresh sync consent before logging to a newly created or replacement database
+                root.notionEnabled = false
+                root.notionDatabaseId = newDbId
+                root.notionDatabaseInput = cData.url || newDbId
+                root.notionSchema = null
+                root.notionTargetGeneration += 1
                 var created = root.applyInspectedSchema(cData)
                 root.notionStatusIsError = false
-                root.notionStatusMessage = "Created \"" + created.dbTitle + "\" database with all 6 columns!"
-                    + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
+                root.notionStatusMessage = (isReplacement ? "Created replacement \"" : "Created \"")
+                    + created.dbTitle + "\" database with all 6 columns! Turn on Notion Sync above to start logging."
                 root.notionSetupSucceeded()
                 // Best-effort onboarding tip right below the inline database
-                root.notionRequest("PATCH", "/blocks/" + parentPageId + "/children", Notion.buildTipCalloutPayload(), function() {})
-            })
+                root.notionRequest("PATCH", "/blocks/" + parentPageId + "/children", Notion.buildTipCalloutPayload(), function() {}, bound.token)
+            }, bound.token)
         }
         root.notionBusy = true
         root.notionStatusIsError = false
         root.notionStatusMessage = "Inspecting Notion target…"
-        root.notionRequest("GET", "/databases/" + root.notionDatabaseId, null, function(ok, status, data, err) {
+        root.notionRequest("GET", "/databases/" + bound.databaseId, null, function(ok, status, data, err) {
+            if (!isBound()) return
             if (!ok) {
                 if (Notion.isPageNotDatabaseError(status, data, err)) {
-                    createDatabaseInPage(root.notionDatabaseId)
+                    createDatabaseInPage(bound.databaseId, false)
                     return
                 }
                 root.notionBusy = false
@@ -585,7 +646,7 @@ BarWidget {
             }
             if (data && (data.archived || data.in_trash)) {
                 if (data.parent && data.parent.type === "page_id" && data.parent.page_id) {
-                    createDatabaseInPage(data.parent.page_id)
+                    createDatabaseInPage(data.parent.page_id, true)
                 } else {
                     root.notionBusy = false
                     root.notionStatusIsError = true
@@ -603,7 +664,8 @@ BarWidget {
                 return
             }
             root.notionStatusMessage = "Adding " + inspected.missingNames.join(", ") + "…"
-            root.notionRequest("PATCH", "/databases/" + root.notionDatabaseId, { properties: inspected.missingPatch }, function(pOk, pStatus, pData, pErr) {
+            root.notionRequest("PATCH", "/databases/" + bound.databaseId, { properties: inspected.missingPatch }, function(pOk, pStatus, pData, pErr) {
+                if (!isBound()) return
                 root.notionBusy = false
                 if (!pOk) {
                     root.notionStatusIsError = true
@@ -615,8 +677,8 @@ BarWidget {
                 root.notionStatusMessage = "Ready! Added " + inspected.missingNames.length + " column(s) to \"" + after.dbTitle + "\"."
                     + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
                 root.notionSetupSucceeded()
-            })
-        })
+            }, bound.token)
+        }, bound.token)
     }
 
     Timer {
