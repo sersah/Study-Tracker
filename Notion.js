@@ -500,6 +500,7 @@ function applyAnnotation(queue, id, description, confidence) {
             next.description = String(description || "").trim();
             next.confidence = String(confidence || "").trim();
             next.annotated = true;
+            next.manualRetryOnly = false;
             next.lastError = "";
             next.syncStatus = next.pageId ? "pending_update" : "pending_create";
             out.push(next);
@@ -567,6 +568,7 @@ function markSyncResult(queue, id, result) {
             var hasPageId = Boolean((result && result.pageId) || next.pageId);
             if (result && result.ok && (!result.wasCreate || hasPageId)) {
                 if (result.pageId) next.pageId = result.pageId;
+                next.manualRetryOnly = false;
                 next.lastError = "";
                 // If the user annotated/dismissed while a create was in flight, follow up with an update
                 var needsFollowUp = Boolean(result.wasCreate && next.annotated && (next.description.length > 0 || next.confidence.length > 0) && !result.includedAnnotation);
@@ -575,8 +577,10 @@ function markSyncResult(queue, id, result) {
                     continue; // Both synced and annotated/dismissed -> prune
                 }
             } else {
-                if (result && result.clearPageId) next.pageId = "";
-                if (result && result.retainLocally) next.annotated = false;
+                if (result && result.retainLocally) {
+                    next.annotated = false;
+                    next.manualRetryOnly = true;
+                }
                 next.syncStatus = "error";
                 next.lastError = (result && result.error)
                     ? String(result.error)
@@ -590,13 +594,14 @@ function markSyncResult(queue, id, result) {
     return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED);
 }
 
-function nextPendingItem(queue, excludeIds, databaseId) {
+function nextPendingItem(queue, excludeIds, databaseId, includeManualOnly) {
     var list = Array.isArray(queue) ? queue : [];
     var checkDb = (databaseId !== undefined && databaseId !== null);
     var targetDb = checkDb ? String(databaseId).trim() : "";
     for (var i = 0; i < list.length; i++) {
         var it = list[i];
         if (!it || (excludeIds && excludeIds[it.id])) continue;
+        if (!includeManualOnly && it.manualRetryOnly) continue;
         if (checkDb && (!it.databaseId || it.databaseId !== targetDb)) continue;
         if (it.syncStatus === "pending_create" || it.syncStatus === "pending_update" || it.syncStatus === "error") {
             return it;

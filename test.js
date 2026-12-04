@@ -506,9 +506,11 @@ assert.strictEqual(Notion.formatTimeShort("not-a-date"), "");
 const noIdItem = Notion.createQueueItem(20 * 60, todayMidday, "Math", "pomodoro");
 const noIdRes = Notion.markSyncResult([noIdItem], noIdItem.id, { ok: true, pageId: "", wasCreate: true });
 assert.strictEqual(noIdRes[0].syncStatus, "error");
-const clearIdRes = Notion.markSyncResult([{ id: "e1", pageId: "pg_dead", syncStatus: "pending_update", annotated: true }], "e1", { ok: false, clearPageId: true, error: "Not found" });
-assert.strictEqual(clearIdRes[0].pageId, "");
-assert.strictEqual(Notion.removeItem(clearIdRes, "e1").length, 0);
+const keepIdRes = Notion.markSyncResult([{ id: "e1", pageId: "pg_dead", syncStatus: "pending_update", annotated: true }], "e1", { ok: false, retainLocally: true, error: "Not found" });
+assert.strictEqual(keepIdRes[0].pageId, "pg_dead");
+assert.strictEqual(keepIdRes[0].annotated, false);
+assert.strictEqual(keepIdRes[0].manualRetryOnly, true);
+assert.strictEqual(Notion.removeItem(keepIdRes, "e1").length, 0);
 
 const bigQueue = [];
 for (let k = 0; k < 60; k++) {
@@ -679,12 +681,20 @@ movedQueue = Notion.markSyncResult(movedQueue, movedItem.id, {
 });
 assert.strictEqual(movedQueue.length, 1);
 assert.strictEqual(movedQueue[0].annotated, false);
+assert.strictEqual(movedQueue[0].manualRetryOnly, true);
 assert.strictEqual(movedQueue[0].syncStatus, "error");
 assert.strictEqual(movedQueue[0].description, "Private study notes");
 assert.strictEqual(movedQueue[0].confidence, "Confident");
 assert.strictEqual(movedQueue[0].pageId, "11111111-2222-3333-4444-555555555555");
+// Locally retained items are skipped by automatic retries, included on manual retry, and re-enabled on Save
+assert.strictEqual(Notion.nextPendingItem(movedQueue, null, authDb), null);
+assert.strictEqual(Notion.nextPendingItem(movedQueue, null, authDb, true).id, movedItem.id);
+const reAnnotated = Notion.applyAnnotation(movedQueue, movedItem.id, "Updated note", "Confident");
+assert.strictEqual(reAnnotated[0].manualRetryOnly, false);
+assert.strictEqual(reAnnotated[0].pageId, "11111111-2222-3333-4444-555555555555");
+assert.strictEqual(reAnnotated[0].syncStatus, "pending_update");
 
-const syncFnMatch = barQml.match(/function syncNotionQueue\(\) \{[\s\S]*?\n    \}\n\n    Component\.onCompleted:/);
+const syncFnMatch = barQml.match(/function syncNotionQueue\([^)]*\) \{[\s\S]*?\n    \}\n\n    Component\.onCompleted:/);
 assert.ok(syncFnMatch, "syncNotionQueue found in BarWidget.qml");
 const syncFnSrc = syncFnMatch[0];
 const getIdx = syncFnSrc.indexOf('root.notionRequest("GET", "/pages/" + cleanPageId');
@@ -692,5 +702,17 @@ const checkIdx = syncFnSrc.indexOf("Notion.pageBelongsToDatabase(pData, startDbI
 const patchIdx = syncFnSrc.indexOf('sendWrite(latest, false, latestAnnotated, "PATCH", "/pages/" + cleanPageId');
 assert.ok(getIdx !== -1 && checkIdx > getIdx && patchIdx > checkIdx, "syncNotionQueue confirms parent via GET /pages/ before PATCH");
 assert.ok(syncFnSrc.includes("retainLocally: true"), "syncNotionQueue retains annotation locally if page moved");
+assert.ok(!syncFnSrc.includes("clearPageId"), "syncNotionQueue never clears pageId to convert an update into a create");
+assert.ok(syncFnSrc.includes("pStatus === 404"), "syncNotionQueue retains locally on 404 from GET /pages/");
+assert.ok(syncFnSrc.includes("status === 404"), "syncNotionQueue retains locally on 404 from PATCH /pages/");
+assert.ok(syncFnSrc.includes("Notion.extractDatabaseId(data && data.id)"), "POST /pages normalizes returned page ID");
+
+// 17. Notion API edge cases: trashed pages, setup type mismatches, parent UUID validation, error count scoping, sync toggle guard
+const testConnMatch = barQml.match(/function testNotionConnection\(\) \{[\s\S]*?\n    \}\n\n    function setupNotionColumns/);
+assert.ok(testConnMatch && testConnMatch[0].includes("pData.archived || pData.in_trash"), "testNotionConnection rejects trashed/archived pages");
+assert.ok(setupFnSrc.includes("Notion.extractDatabaseId(data.parent.page_id)"), "setupNotionColumns validates archived DB parent.page_id");
+assert.ok(setupFnSrc.includes("inspected.mismatches.length > 0") && setupFnSrc.includes("after.mismatches.length > 0"), "setupNotionColumns reports column type mismatches");
+assert.ok(/notionErrorCount:\s*\{[\s\S]*?it\.databaseId === dbId/.test(barQml), "notionErrorCount is scoped to active databaseId");
+assert.ok(/var wantEnabled = !notionTab\.w\.notionEnabled[\s\S]*?notionTab\.commitCredentials\(\)[\s\S]*?saveNotionConfig\(\{ enabled: wantEnabled \}\)/.test(notionTabQml), "Notion Sync toggle snapshots intent before commitCredentials");
 
 console.log("All Model.js and Notion.js tests passed.");

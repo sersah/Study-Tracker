@@ -57,8 +57,10 @@ BarWidget {
     readonly property int notionErrorCount: {
         var n = 0
         var q = root.notionQueue || []
+        var dbId = root.notionDatabaseId
         for (var i = 0; i < q.length; i++) {
-            if (q[i] && q[i].syncStatus === "error") n++
+            var it = q[i]
+            if (it && dbId && it.databaseId === dbId && it.syncStatus === "error") n++
         }
         return n
     }
@@ -68,7 +70,7 @@ BarWidget {
         var dbId = root.notionDatabaseId
         for (var i = 0; i < q.length; i++) {
             var it = q[i]
-            if (!it || !dbId || it.databaseId !== dbId) continue
+            if (!it || !dbId || it.databaseId !== dbId || it.manualRetryOnly) continue
             if (it.syncStatus === "pending_create" || it.syncStatus === "pending_update" || it.syncStatus === "error") n++
         }
         return n
@@ -123,6 +125,7 @@ BarWidget {
     property bool storageReady: false
     property bool notionConfigReady: false
     property bool notionSyncPendingAgain: false
+    property bool notionSyncPendingManual: false
     property int notionTargetGeneration: 0
     property int notionActiveRequestId: 0
     property var recoveredPendingSession: null
@@ -553,6 +556,11 @@ BarWidget {
                             root.notionStatusMessage = pErr
                             return
                         }
+                        if (pData && (pData.archived || pData.in_trash)) {
+                            root.notionStatusIsError = true
+                            root.notionStatusMessage = "This page is in Notion's Trash — restore it or paste an active page link."
+                            return
+                        }
                         root.notionStatusIsError = false
                         root.notionStatusMessage = "Connected to page — click Setup Database to create \"Study Tracker\" inside it."
                     }, bound.token)
@@ -645,8 +653,9 @@ BarWidget {
                 return
             }
             if (data && (data.archived || data.in_trash)) {
-                if (data.parent && data.parent.type === "page_id" && data.parent.page_id) {
-                    createDatabaseInPage(data.parent.page_id, true)
+                var parentPageId = (data.parent && data.parent.type === "page_id") ? Notion.extractDatabaseId(data.parent.page_id) : ""
+                if (parentPageId) {
+                    createDatabaseInPage(parentPageId, true)
                 } else {
                     root.notionBusy = false
                     root.notionStatusIsError = true
@@ -657,6 +666,11 @@ BarWidget {
             var inspected = root.applyInspectedSchema(data)
             if (!inspected.hasMissing) {
                 root.notionBusy = false
+                if (inspected.mismatches.length > 0) {
+                    root.notionStatusIsError = true
+                    root.notionStatusMessage = "Connected to \"" + inspected.dbTitle + "\" — type mismatch: " + inspected.mismatches.join(", ")
+                    return
+                }
                 root.notionStatusIsError = false
                 root.notionStatusMessage = "All 6 columns already exist in \"" + inspected.dbTitle + "\"."
                     + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
@@ -673,6 +687,11 @@ BarWidget {
                     return
                 }
                 var after = root.applyInspectedSchema(pData)
+                if (after.mismatches.length > 0) {
+                    root.notionStatusIsError = true
+                    root.notionStatusMessage = "Added " + inspected.missingNames.length + " column(s), but type mismatch remains: " + after.mismatches.join(", ")
+                    return
+                }
                 root.notionStatusIsError = false
                 root.notionStatusMessage = "Ready! Added " + inspected.missingNames.length + " column(s) to \"" + after.dbTitle + "\"."
                     + (root.notionEnabled ? "" : " Turn on Notion Sync above to start logging.")
@@ -746,10 +765,12 @@ BarWidget {
         root.saveToDisk()
     }
 
-    function syncNotionQueue() {
+    function syncNotionQueue(includeManualOnly) {
         if (!root.notionEnabled || !root.notionConfigured) return
+        var allowManual = Boolean(includeManualOnly)
         if (root.notionSyncInFlight) {
             root.notionSyncPendingAgain = true
+            if (allowManual) root.notionSyncPendingManual = true
             return
         }
         var bound = root.notionTargetState(0)
@@ -763,9 +784,11 @@ BarWidget {
         }
         function stopPass(allowFollowUp) {
             root.notionSyncInFlight = false
+            var nextManual = root.notionSyncPendingManual
+            root.notionSyncPendingManual = false
             if (allowFollowUp && root.notionSyncPendingAgain && root.notionEnabled && root.notionConfigured) {
                 root.notionSyncPendingAgain = false
-                Qt.callLater(root.syncNotionQueue)
+                Qt.callLater(function() { root.syncNotionQueue(nextManual) })
             } else {
                 root.notionSyncPendingAgain = false
             }
@@ -773,7 +796,7 @@ BarWidget {
         function sendWrite(item, isCreate, hadAnnotation, method, path, payload) {
             root.notionRequest(method, path, payload, function(ok, status, data, err) {
                 if (ok) {
-                    var resPageId = (data && data.id) ? data.id : (isCreate ? "" : item.pageId)
+                    var resPageId = isCreate ? Notion.extractDatabaseId(data && data.id) : item.pageId
                     root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
                         ok: true,
                         pageId: resPageId,
@@ -793,8 +816,10 @@ BarWidget {
                             return
                         }
                         failedThisPass[item.id] = true
+                        var dbUnavailable = !isCreate && (sStatus === 404 || sStatus === 403 || (sOk && sData && (sData.archived || sData.in_trash)))
                         root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
                             ok: false,
+                            retainLocally: dbUnavailable,
                             error: err
                         })
                         root.saveToDisk()
@@ -803,10 +828,13 @@ BarWidget {
                     return
                 }
                 failedThisPass[item.id] = true
+                var unverifiableUpdate = !isCreate && (status === 400 || status === 403 || status === 404)
                 root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
                     ok: false,
-                    clearPageId: (!isCreate && status === 404),
-                    error: err
+                    retainLocally: unverifiableUpdate,
+                    error: unverifiableUpdate
+                        ? "Original Notion page cannot be accessed or verified — annotation kept locally."
+                        : err
                 })
                 root.saveToDisk()
                 if (status === 0 || status === 401 || status === 429 || (isCreate && status === 404)) {
@@ -821,7 +849,7 @@ BarWidget {
                 stopPass(false)
                 return
             }
-            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass, startDbId)
+            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass, startDbId, allowManual)
             if (!item) {
                 stopPass(true)
                 return
@@ -854,10 +882,13 @@ BarWidget {
                 }
                 if (!pOk) {
                     failedThisPass[item.id] = true
+                    var unverifiable = (pStatus === 400 || pStatus === 403 || pStatus === 404)
                     root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
                         ok: false,
-                        clearPageId: (pStatus === 404),
-                        error: pErr
+                        retainLocally: unverifiable,
+                        error: unverifiable
+                            ? "Original Notion page cannot be accessed or verified — annotation kept locally."
+                            : pErr
                     })
                     root.saveToDisk()
                     if (pStatus === 0 || pStatus === 401 || pStatus === 429) {
@@ -892,6 +923,17 @@ BarWidget {
                 }
                 var latestAnnotated = Boolean((latest.description && latest.description.length > 0) || (latest.confidence && latest.confidence.length > 0))
                 var updatePayload = Notion.buildUpdatePagePayload(latest, root.notionSchema, root.notionColumnNames)
+                if (latestAnnotated && Object.keys(updatePayload.properties || {}).length === 0) {
+                    failedThisPass[item.id] = true
+                    root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                        ok: false,
+                        retainLocally: true,
+                        error: "No writable Description/Confidence columns in Notion — annotation kept locally."
+                    })
+                    root.saveToDisk()
+                    step()
+                    return
+                }
                 sendWrite(latest, false, latestAnnotated, "PATCH", "/pages/" + cleanPageId, updatePayload)
             }, bound.token)
         }

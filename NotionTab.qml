@@ -320,7 +320,7 @@ Flickable {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: parent.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
-                            onClicked: if (parent.clickable && notionTab.w) notionTab.w.syncNotionQueue()
+                            onClicked: if (parent.clickable && notionTab.w) notionTab.w.syncNotionQueue(true)
                         }
                     }
                 }
@@ -708,7 +708,7 @@ Flickable {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: if (notionTab.w) notionTab.w.syncNotionQueue()
+                                onClicked: if (notionTab.w) notionTab.w.syncNotionQueue(true)
                             }
                         }
                     }
@@ -857,9 +857,12 @@ Flickable {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (!notionTab.w) return
+                                    var wantEnabled = !notionTab.w.notionEnabled
                                     notionTab.stopSyncPulse()
+                                    tokenField.focus = false
+                                    dbField.focus = false
                                     notionTab.commitCredentials()
-                                    notionTab.w.saveNotionConfig({ enabled: !notionTab.w.notionEnabled })
+                                    notionTab.w.saveNotionConfig({ enabled: wantEnabled })
                                     if (notionTab.w.notionEnabled) notionTab.w.syncNotionQueue()
                                 }
                             }
