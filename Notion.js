@@ -576,6 +576,7 @@ function markSyncResult(queue, id, result) {
                 }
             } else {
                 if (result && result.clearPageId) next.pageId = "";
+                if (result && result.retainLocally) next.annotated = false;
                 next.syncStatus = "error";
                 next.lastError = (result && result.error)
                     ? String(result.error)
@@ -627,6 +628,15 @@ function isTargetBound(bound, current) {
         && bound.generation === current.generation
         && String(bound.databaseId || "") === String(current.databaseId || "")
         && String(bound.token || "").trim() === String(current.token || "").trim();
+}
+
+function pageBelongsToDatabase(pageData, expectedDatabaseId) {
+    if (!pageData || typeof pageData !== "object") return false;
+    if (pageData.archived === true || pageData.in_trash === true) return false;
+    if (!pageData.parent || pageData.parent.type !== "database_id") return false;
+    var expected = extractDatabaseId(expectedDatabaseId);
+    var actual = extractDatabaseId(pageData.parent.database_id);
+    return expected.length > 0 && actual === expected;
 }
 
 function boundedPasteByteLimit(currentLength, selectionLength, maxLength) {

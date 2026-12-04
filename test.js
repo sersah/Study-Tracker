@@ -610,14 +610,20 @@ const emojiClip = Notion.applyBoundedPaste("", 0, 0, "ab😀cd", 3);
 assert.strictEqual(emojiClip.text, "ab");
 assert.strictEqual(Notion.applyBoundedPaste("", 0, 0, "abc\uFFFD", 10).text, "abc");
 
-// Verify NotionTab.qml clipboard shell pipeline enforces byte cap and timeout on real subprocesses
+// Verify BoundedTextField.qml clipboard shell pipeline enforces byte cap and timeout on real subprocesses
 const notionTabQml = fs.readFileSync(__dirname + "/NotionTab.qml", "utf8");
-assert.ok(/BoundedTextField\s*\{\s*id:\s*cardDescField[\s\S]*?maximumLength:\s*500/.test(notionTabQml));
-assert.ok(/BoundedTextField\s*\{\s*id:\s*tokenField[\s\S]*?maximumLength:\s*256/.test(notionTabQml));
-assert.ok(/BoundedTextField\s*\{\s*id:\s*dbField[\s\S]*?maximumLength:\s*1024/.test(notionTabQml));
+const colorPickerQml = fs.readFileSync(__dirname + "/ColorPicker.qml", "utf8");
+const tagMenuQml = fs.readFileSync(__dirname + "/TagMenu.qml", "utf8");
+const boundedFieldQml = fs.readFileSync(__dirname + "/BoundedTextField.qml", "utf8");
+assert.ok(/NotionTextField\s*\{\s*id:\s*cardDescField[\s\S]*?maximumLength:\s*500/.test(notionTabQml));
+assert.ok(/NotionTextField\s*\{\s*id:\s*tokenField[\s\S]*?maximumLength:\s*256/.test(notionTabQml));
+assert.ok(/NotionTextField\s*\{\s*id:\s*dbField[\s\S]*?maximumLength:\s*1024/.test(notionTabQml));
+assert.ok(!/\bTextField\s*\{/.test(notionTabQml), "No raw TextField left in NotionTab.qml");
+assert.ok(!/\bTextField\s*\{/.test(colorPickerQml), "No raw TextField left in ColorPicker.qml");
+assert.ok(!/\bTextField\s*\{/.test(tagMenuQml), "No raw TextField left in TagMenu.qml");
 
-const clipCmdBlock = notionTabQml.match(/readonly property string clipboardReadCmd:\s*([\s\S]*?)\n    property Item pendingPasteField/);
-assert.ok(clipCmdBlock, "clipboardReadCmd found in NotionTab.qml");
+const clipCmdBlock = boundedFieldQml.match(/readonly property string clipboardReadCmd:\s*([\s\S]*?)\n\n\s*property bool _pasteActive/);
+assert.ok(clipCmdBlock, "clipboardReadCmd found in BoundedTextField.qml");
 const clipShellCmd = vm.runInNewContext(clipCmdBlock[1]);
 const clipTmp = fs.mkdtempSync(path.join(os.tmpdir(), "study-tracker-clip-"));
 try {
@@ -643,5 +649,48 @@ try {
 } finally {
     fs.rmSync(clipTmp, { recursive: true, force: true });
 }
+
+// 16. Queued update parent verification & local retention if page moved
+const authDb = "01234567-89ab-cdef-0123-456789abcdef";
+const otherDb = "fedcba98-7654-3210-fedc-ba9876543210";
+assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "database_id", database_id: authDb } }, authDb), true);
+assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "database_id", database_id: "0123456789ABCDEF0123456789ABCDEF" } }, authDb), true);
+assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "database_id", database_id: otherDb } }, authDb), false);
+assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "page_id", page_id: authDb } }, authDb), false);
+assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "workspace", workspace: true } }, authDb), false);
+assert.strictEqual(Notion.pageBelongsToDatabase({ archived: true, parent: { type: "database_id", database_id: authDb } }, authDb), false);
+assert.strictEqual(Notion.pageBelongsToDatabase({ in_trash: true, parent: { type: "database_id", database_id: authDb } }, authDb), false);
+assert.strictEqual(Notion.pageBelongsToDatabase(null, authDb), false);
+
+const movedItem = Notion.createQueueItem(30 * 60, todayMidday, "Math", "pomodoro", authDb);
+let movedQueue = Notion.markSyncResult([movedItem], movedItem.id, {
+    ok: true,
+    pageId: "11111111-2222-3333-4444-555555555555",
+    wasCreate: true,
+    includedAnnotation: false
+});
+movedQueue = Notion.applyAnnotation(movedQueue, movedItem.id, "Private study notes", "Confident");
+assert.strictEqual(movedQueue[0].annotated, true);
+assert.strictEqual(movedQueue[0].syncStatus, "pending_update");
+movedQueue = Notion.markSyncResult(movedQueue, movedItem.id, {
+    ok: false,
+    retainLocally: true,
+    error: "Notion page moved out of the authorized database — annotation kept locally."
+});
+assert.strictEqual(movedQueue.length, 1);
+assert.strictEqual(movedQueue[0].annotated, false);
+assert.strictEqual(movedQueue[0].syncStatus, "error");
+assert.strictEqual(movedQueue[0].description, "Private study notes");
+assert.strictEqual(movedQueue[0].confidence, "Confident");
+assert.strictEqual(movedQueue[0].pageId, "11111111-2222-3333-4444-555555555555");
+
+const syncFnMatch = barQml.match(/function syncNotionQueue\(\) \{[\s\S]*?\n    \}\n\n    Component\.onCompleted:/);
+assert.ok(syncFnMatch, "syncNotionQueue found in BarWidget.qml");
+const syncFnSrc = syncFnMatch[0];
+const getIdx = syncFnSrc.indexOf('root.notionRequest("GET", "/pages/" + cleanPageId');
+const checkIdx = syncFnSrc.indexOf("Notion.pageBelongsToDatabase(pData, startDbId)");
+const patchIdx = syncFnSrc.indexOf('sendWrite(latest, false, latestAnnotated, "PATCH", "/pages/" + cleanPageId');
+assert.ok(getIdx !== -1 && checkIdx > getIdx && patchIdx > checkIdx, "syncNotionQueue confirms parent via GET /pages/ before PATCH");
+assert.ok(syncFnSrc.includes("retainLocally: true"), "syncNotionQueue retains annotation locally if page moved");
 
 console.log("All Model.js and Notion.js tests passed.");

@@ -371,7 +371,7 @@ Rectangle {
             width: parent.width
             spacing: Style.space(6)
 
-            TextField {
+            BoundedTextField {
                 id: customHexInput
                 Layout.fillWidth: true
                 Layout.preferredHeight: Style.space(28)

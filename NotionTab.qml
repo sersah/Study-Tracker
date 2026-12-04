@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
-import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -27,133 +26,11 @@ Flickable {
     property int focusedColumnFields: 0
     property var drafts: ({}) // id -> { description, confidence }
 
-    // Async byte- and duration-bounded clipboard reader so large/stalled pastes never block the shared shell
-    readonly property string clipboardReadCmd:
-        "if [ -n \"${WAYLAND_DISPLAY:-}\" ] && command -v wl-paste >/dev/null 2>&1; then "
-        + "if [ \"$1\" = \"primary\" ]; then wl-paste --primary --no-newline --type text 2>/dev/null; "
-        + "else wl-paste --no-newline --type text 2>/dev/null; fi; "
-        + "elif command -v xclip >/dev/null 2>&1; then "
-        + "sel=clipboard; [ \"$1\" = \"primary\" ] && sel=primary; "
-        + "xclip -o -selection \"$sel\" 2>/dev/null; "
-        + "elif command -v xsel >/dev/null 2>&1; then "
-        + "flag=-ob; [ \"$1\" = \"primary\" ] && flag=-op; "
-        + "xsel \"$flag\" 2>/dev/null; "
-        + "fi | head -c \"$2\""
-    property Item pendingPasteField: null
-    property bool pendingPasteStreamDone: false
-    property bool pendingPasteExited: false
-    property int pendingPasteExitCode: -1
-    property string pendingPasteText: ""
-
-    Timer {
-        id: pasteWatchdog
-        interval: 2000
-        repeat: false
-        onTriggered: notionTab.cancelBoundedPaste()
-    }
-
-    Process {
-        id: clipboardPasteProc
-        stdout: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: {
-                notionTab.pendingPasteText = String(text || "")
-                notionTab.pendingPasteStreamDone = true
-                notionTab.tryFinishBoundedPaste()
-            }
-        }
-        onExited: function(exitCode) {
-            notionTab.pendingPasteExitCode = exitCode
-            notionTab.pendingPasteExited = true
-            notionTab.tryFinishBoundedPaste()
-        }
-    }
-
-    function cancelBoundedPaste() {
-        pasteWatchdog.stop()
-        pendingPasteField = null
-        pendingPasteStreamDone = false
-        pendingPasteExited = false
-        pendingPasteExitCode = -1
-        pendingPasteText = ""
-        if (clipboardPasteProc.running) clipboardPasteProc.running = false
-    }
-
-    function requestBoundedPaste(field, primary) {
-        if (!field || field.readOnly || clipboardPasteProc.running) return
-        var maxLen = field.maximumLength > 0 ? field.maximumLength : 500
-        var selLen = field.selectedText ? field.selectedText.length : 0
-        var budget = Notion.boundedPasteByteLimit(field.text.length, selLen, maxLen)
-        if (budget.maxBytes <= 0) return
-        pendingPasteField = field
-        pendingPasteStreamDone = false
-        pendingPasteExited = false
-        pendingPasteExitCode = -1
-        pendingPasteText = ""
-        clipboardPasteProc.command = [
-            "timeout", "-k", "0.5", "1s",
-            "sh", "-c", notionTab.clipboardReadCmd,
-            "sh", primary ? "primary" : "clipboard", String(budget.maxBytes)
-        ]
-        clipboardPasteProc.running = true
-        pasteWatchdog.restart()
-    }
-
-    function tryFinishBoundedPaste() {
-        if (!pendingPasteStreamDone || !pendingPasteExited) return
-        pasteWatchdog.stop()
-        var target = pendingPasteField
-        var exitCode = pendingPasteExitCode
-        var raw = pendingPasteText
-        pendingPasteField = null
-        pendingPasteStreamDone = false
-        pendingPasteExited = false
-        pendingPasteExitCode = -1
-        pendingPasteText = ""
-        if (exitCode !== 0 || !target || !target.activeFocus || !raw || raw.length === 0) return
-        var maxLen = target.maximumLength > 0 ? target.maximumLength : 500
-        var hasSel = target.selectedText && target.selectedText.length > 0
-        var s0 = hasSel ? target.selectionStart : target.cursorPosition
-        var s1 = hasSel ? target.selectionEnd : target.cursorPosition
-        var applied = Notion.applyBoundedPaste(target.text, s0, s1, raw, maxLen)
-        if (applied.inserted.length === 0) return
-        target.text = applied.text
-        target.cursorPosition = applied.cursorPosition
-        if (target.boundedPasted) target.boundedPasted()
-    }
-
-    component BoundedTextField: TextField {
-        id: boundedField
-        signal boundedPasted()
-
-        function paste() {
-            notionTab.requestBoundedPaste(boundedField, false)
-        }
-
-        Keys.onPressed: function(event) {
-            if (event.matches(StandardKey.Paste)
-                || event.key === Qt.Key_Paste
-                || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))
-                || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier))) {
-                event.accepted = true
-                notionTab.requestBoundedPaste(boundedField, false)
-            }
-        }
-
+    component NotionTextField: BoundedTextField {
         Keys.onEscapePressed: function(event) {
             event.accepted = true
             focus = false
             notionTab.releaseInputFocus()
-        }
-
-        MouseArea {
-            anchors.fill: parent
-            acceptedButtons: Qt.MiddleButton
-            cursorShape: Qt.IBeamCursor
-            onClicked: {
-                boundedField.forceActiveFocus()
-                notionTab.requestBoundedPaste(boundedField, true)
-            }
         }
     }
 
@@ -162,7 +39,6 @@ Flickable {
             showToken = false
             focusedCardFields = 0
             focusedColumnFields = 0
-            cancelBoundedPaste()
             stopSyncPulse()
         }
     }
@@ -323,7 +199,6 @@ Flickable {
         function onOpenedChanged() {
             if (notionTab.panel && !notionTab.panel.opened) {
                 notionTab.showToken = false
-                notionTab.cancelBoundedPaste()
                 notionTab.stopSyncPulse()
             }
         }
@@ -637,7 +512,7 @@ Flickable {
                             }
 
                             // Description input
-                            BoundedTextField {
+                            NotionTextField {
                                 id: cardDescField
                                 width: parent.width
                                 implicitHeight: Style.space(30)
@@ -647,7 +522,6 @@ Flickable {
                                 font.pixelSize: Style.font.bodySmall
                                 maximumLength: 500
                                 onTextEdited: notionTab.setDraft(card.cardItemId, text, card.selectedConfidence)
-                                onBoundedPasted: notionTab.setDraft(card.cardItemId, text, card.selectedConfidence)
                                 onAccepted: card.submitCard()
                                 onActiveFocusChanged: {
                                     notionTab.focusedCardFields += activeFocus ? 1 : -1
@@ -1040,7 +914,7 @@ Flickable {
                             width: parent.width
                             spacing: Style.space(5)
 
-                            BoundedTextField {
+                            NotionTextField {
                                 id: tokenField
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: Style.space(30)
@@ -1110,7 +984,7 @@ Flickable {
                             }
                         }
 
-                        BoundedTextField {
+                        NotionTextField {
                             id: dbField
                             width: parent.width
                             implicitHeight: Style.space(30)
@@ -1262,7 +1136,7 @@ Flickable {
                                     color: notionTab.dim
                                 }
 
-                                BoundedTextField {
+                                NotionTextField {
                                     width: parent.width
                                     implicitHeight: Style.space(26)
                                     foreground: notionTab.fg

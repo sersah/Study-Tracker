@@ -112,7 +112,7 @@ Item {
                     }
                 }
 
-                TextField {
+                BoundedTextField {
                     id: tagInput
                     Layout.fillWidth: true
                     Layout.preferredHeight: Style.space(30)

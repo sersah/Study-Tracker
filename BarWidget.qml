@@ -752,9 +752,15 @@ BarWidget {
             root.notionSyncPendingAgain = true
             return
         }
-        var startDbId = root.notionDatabaseId
+        var bound = root.notionTargetState(0)
+        var startDbId = bound.databaseId
         var failedThisPass = Object.create(null)
         var schemaRefreshedThisPass = false
+        function isSyncBound() {
+            return root.notionEnabled
+                && root.notionConfigured
+                && Notion.isTargetBound(bound, root.notionTargetState(0))
+        }
         function stopPass(allowFollowUp) {
             root.notionSyncInFlight = false
             if (allowFollowUp && root.notionSyncPendingAgain && root.notionEnabled && root.notionConfigured) {
@@ -764,25 +770,7 @@ BarWidget {
                 root.notionSyncPendingAgain = false
             }
         }
-        function step() {
-            if (!root.notionEnabled || !root.notionConfigured || root.notionDatabaseId !== startDbId) {
-                stopPass(false)
-                return
-            }
-            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass, startDbId)
-            if (!item) {
-                stopPass(true)
-                return
-            }
-            root.notionSyncInFlight = true
-            var isCreate = !item.pageId
-            var hadAnnotation = Boolean((item.description && item.description.length > 0) || (item.confidence && item.confidence.length > 0))
-            var method = isCreate ? "POST" : "PATCH"
-            var path = isCreate ? "/pages" : ("/pages/" + item.pageId)
-            var payload = isCreate
-                ? Notion.buildCreatePagePayload(startDbId, item, root.notionSchema, root.notionColumnNames)
-                : Notion.buildUpdatePagePayload(item, root.notionSchema, root.notionColumnNames)
-
+        function sendWrite(item, isCreate, hadAnnotation, method, path, payload) {
             root.notionRequest(method, path, payload, function(ok, status, data, err) {
                 if (ok) {
                     var resPageId = (data && data.id) ? data.id : (isCreate ? "" : item.pageId)
@@ -796,10 +784,10 @@ BarWidget {
                     step()
                     return
                 }
-                if (status === 400 && !schemaRefreshedThisPass && root.notionEnabled && root.notionDatabaseId === startDbId) {
+                if (status === 400 && !schemaRefreshedThisPass && isSyncBound()) {
                     schemaRefreshedThisPass = true
                     root.notionRequest("GET", "/databases/" + startDbId, null, function(sOk, sStatus, sData, sErr) {
-                        if (sOk && sData && root.notionEnabled && root.notionDatabaseId === startDbId) {
+                        if (sOk && sData && !sData.archived && !sData.in_trash && isSyncBound()) {
                             root.applyInspectedSchema(sData)
                             step()
                             return
@@ -811,7 +799,7 @@ BarWidget {
                         })
                         root.saveToDisk()
                         stopPass(false)
-                    })
+                    }, bound.token)
                     return
                 }
                 failedThisPass[item.id] = true
@@ -826,7 +814,86 @@ BarWidget {
                     return
                 }
                 step()
-            })
+            }, bound.token)
+        }
+        function step() {
+            if (!isSyncBound()) {
+                stopPass(false)
+                return
+            }
+            var item = Notion.nextPendingItem(root.notionQueue, failedThisPass, startDbId)
+            if (!item) {
+                stopPass(true)
+                return
+            }
+            root.notionSyncInFlight = true
+            var isCreate = !item.pageId
+            var hadAnnotation = Boolean((item.description && item.description.length > 0) || (item.confidence && item.confidence.length > 0))
+            if (isCreate) {
+                var createPayload = Notion.buildCreatePagePayload(startDbId, item, root.notionSchema, root.notionColumnNames)
+                sendWrite(item, true, hadAnnotation, "POST", "/pages", createPayload)
+                return
+            }
+            var cleanPageId = Notion.extractDatabaseId(item.pageId)
+            if (!cleanPageId) {
+                failedThisPass[item.id] = true
+                root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                    ok: false,
+                    retainLocally: true,
+                    error: "Saved Notion page ID is invalid — annotation kept locally."
+                })
+                root.saveToDisk()
+                step()
+                return
+            }
+            // Confirm the page still belongs to the authorized database before writing private annotations
+            root.notionRequest("GET", "/pages/" + cleanPageId, null, function(pOk, pStatus, pData, pErr) {
+                if (!isSyncBound()) {
+                    stopPass(false)
+                    return
+                }
+                if (!pOk) {
+                    failedThisPass[item.id] = true
+                    root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                        ok: false,
+                        clearPageId: (pStatus === 404),
+                        error: pErr
+                    })
+                    root.saveToDisk()
+                    if (pStatus === 0 || pStatus === 401 || pStatus === 429) {
+                        stopPass(false)
+                        return
+                    }
+                    step()
+                    return
+                }
+                if (!Notion.pageBelongsToDatabase(pData, startDbId)) {
+                    failedThisPass[item.id] = true
+                    var movedMsg = (pData && (pData.archived || pData.in_trash))
+                        ? "Notion page is in Trash — annotation kept locally."
+                        : "Notion page moved out of the authorized database — annotation kept locally."
+                    root.notionQueue = Notion.markSyncResult(root.notionQueue, item.id, {
+                        ok: false,
+                        retainLocally: true,
+                        error: movedMsg
+                    })
+                    root.saveToDisk()
+                    step()
+                    return
+                }
+                var latest = null
+                var curQ = root.notionQueue || []
+                for (var qi = 0; qi < curQ.length; qi++) {
+                    if (curQ[qi] && curQ[qi].id === item.id) { latest = curQ[qi]; break }
+                }
+                if (!latest || latest.pageId !== item.pageId) {
+                    step()
+                    return
+                }
+                var latestAnnotated = Boolean((latest.description && latest.description.length > 0) || (latest.confidence && latest.confidence.length > 0))
+                var updatePayload = Notion.buildUpdatePagePayload(latest, root.notionSchema, root.notionColumnNames)
+                sendWrite(latest, false, latestAnnotated, "PATCH", "/pages/" + cleanPageId, updatePayload)
+            }, bound.token)
         }
         step()
     }
