@@ -7,6 +7,8 @@ var MAX_SYNCED_UNANNOTATED = 50;
 var MAX_LOCAL_ANNOTATED = 100;
 var MAX_RESPONSE_BYTES = 262144; // 256 KB hard response body cap
 var MAX_STREAM_BYTES = 262272;   // 256 KB body + 128 B trailer headroom
+var MAX_REQUEST_BYTES = 65536;   // 64 KB hard request JSON cap
+var MAX_SEED_TAG_OPTIONS = 100;  // Notion select property cap
 var CONNECT_TIMEOUT_SEC = 10;
 var REQUEST_TIMEOUT_SEC = 15;
 var MAX_CONFIG_FILE_BYTES = 524288;  // 512 KB cap for notion.json
@@ -352,7 +354,7 @@ function buildColumnDefinition(key, seedTags, tagColorFn, dateColName) {
         var opts = [];
         var seen = Object.create(null);
         if (Array.isArray(seedTags)) {
-            for (var i = 0; i < seedTags.length; i++) {
+            for (var i = 0; i < seedTags.length && opts.length < MAX_SEED_TAG_OPTIONS; i++) {
                 var clean = sanitizeSelectName(seedTags[i]);
                 var lk = clean.toLowerCase();
                 if (!seen[lk]) {
@@ -502,14 +504,18 @@ function buildReconcileQueryPayload(syncIdColName, clientSessionId) {
             property: col,
             rich_text: { equals: cleanId }
         },
-        page_size: 1
+        page_size: 5
     };
 }
 
 function evaluateReconcileResponse(res, expectedDatabaseId, clientSessionId, syncIdColName) {
     var cleanId = normalizeClientSessionId(clientSessionId);
+    var colName = String(syncIdColName || "").trim();
     if (!cleanId) {
         return { outcome: "inconclusive", pageId: "", error: "Missing session sync ID" };
+    }
+    if (!colName) {
+        return { outcome: "inconclusive", pageId: "", error: "Missing Sync ID column name" };
     }
     if (!res || !res.ok || res.status !== 200 || res.oversized || !res.data || !Array.isArray(res.data.results)) {
         return {
@@ -519,35 +525,45 @@ function evaluateReconcileResponse(res, expectedDatabaseId, clientSessionId, syn
         };
     }
     if (res.data.results.length === 0) {
-        return { outcome: "absent", pageId: "", error: "" };
-    }
-    var page = res.data.results[0];
-    if (!pageBelongsToDatabase(page, expectedDatabaseId)) {
-        return {
-            outcome: "inconclusive",
-            pageId: "",
-            error: "Matching Notion page could not be verified in the authorized database"
-        };
-    }
-    var pageId = extractDatabaseId(page && page.id);
-    if (!pageId) {
-        return {
-            outcome: "inconclusive",
-            pageId: "",
-            error: "Matching Notion page returned an invalid page ID"
-        };
-    }
-    if (page && page.properties && syncIdColName && Object.prototype.hasOwnProperty.call(page.properties, syncIdColName)) {
-        var foundSyncId = extractRichTextPlain(page.properties[syncIdColName]).trim();
-        if (foundSyncId !== cleanId) {
+        // Notion filtered queries can return an empty page with has_more: true; never conclude absent on partial results
+        if (res.data.has_more === true) {
             return {
                 outcome: "inconclusive",
                 pageId: "",
-                error: "Reconciliation response did not match session sync ID"
+                error: "Notion query returned incomplete paginated results"
             };
         }
+        return { outcome: "absent", pageId: "", error: "" };
     }
-    return { outcome: "found", pageId: pageId, error: "" };
+    var lastError = "Matching Notion page could not be verified in the authorized database";
+    for (var i = 0; i < res.data.results.length; i++) {
+        var page = res.data.results[i];
+        if (!pageBelongsToDatabase(page, expectedDatabaseId)) {
+            lastError = "Matching Notion page could not be verified in the authorized database";
+            continue;
+        }
+        var pageId = extractDatabaseId(page && page.id);
+        if (!pageId) {
+            lastError = "Matching Notion page returned an invalid page ID";
+            continue;
+        }
+        if (!page.properties || typeof page.properties !== "object"
+            || !Object.prototype.hasOwnProperty.call(page.properties, colName)) {
+            lastError = "Reconciliation response omitted the Sync ID property";
+            continue;
+        }
+        var foundSyncId = extractRichTextPlain(page.properties[colName]).trim();
+        if (foundSyncId !== cleanId) {
+            lastError = "Reconciliation response did not match session sync ID";
+            continue;
+        }
+        return { outcome: "found", pageId: pageId, error: "" };
+    }
+    return {
+        outcome: "inconclusive",
+        pageId: "",
+        error: lastError
+    };
 }
 
 // -------------------------------------------------------------------------
@@ -598,7 +614,7 @@ function isValidToken(token) {
     if (typeof token !== "string") return false;
     var clean = token.trim();
     if (clean.length === 0 || clean.length > 512) return false;
-    return !/[\x00-\x1f\x7f]/.test(clean);
+    return /^[\x21-\x7e]+$/.test(clean);
 }
 
 function makeResponseMarker() {
@@ -640,6 +656,9 @@ function buildCurlConfig(method, path, bodyObj, token, marker) {
         var json = JSON.stringify(bodyObj);
         if (typeof json !== "string" || /[\r\n\0]/.test(json)) {
             return { ok: false, error: "Invalid request payload" };
+        }
+        if (utf8ByteLength(json) > MAX_REQUEST_BYTES) {
+            return { ok: false, error: "Request payload exceeds size limit" };
         }
         lines.push('data-raw = "' + escapeCurlConfigString(json) + '"');
     }
@@ -829,8 +848,8 @@ function normalizeQueueItem(raw) {
     var next = cloneItem(raw);
     next.id = String(next.id || ("nq_" + Date.now() + "_" + Math.floor(Math.random() * 10000)));
     next.clientSessionId = normalizeClientSessionId(next.clientSessionId) || generateClientSessionId();
-    next.databaseId = String(next.databaseId || "").trim();
-    next.attemptedDatabaseId = extractDatabaseId(next.attemptedDatabaseId) || String(next.attemptedDatabaseId || "").trim();
+    next.databaseId = extractDatabaseId(next.databaseId) || "";
+    next.attemptedDatabaseId = extractDatabaseId(next.attemptedDatabaseId) || "";
     next.tag = String(next.tag || "General").trim() || "General";
     next.mode = String(next.mode || "pomodoro");
     next.durationSeconds = Math.max(60, Math.floor(Number(next.durationSeconds) || 60));
@@ -838,7 +857,7 @@ function normalizeQueueItem(raw) {
     next.endIso = String(next.endIso || "");
     next.description = String(next.description || "").trim().slice(0, 2000);
     next.confidence = String(next.confidence || "").trim();
-    next.pageId = extractDatabaseId(next.pageId) || String(next.pageId || "").trim();
+    next.pageId = extractDatabaseId(next.pageId) || "";
     next.annotated = Boolean(next.annotated);
     next.manualRetryOnly = Boolean(next.manualRetryOnly);
     next.lastError = String(next.lastError || "");
@@ -853,11 +872,14 @@ function normalizeQueueItem(raw) {
         var hasNote = next.description.length > 0 || next.confidence.length > 0;
         next.annotationLocalOnly = Boolean(next.annotationLocalOnly || hasNote);
     } else {
-        if (next.createState !== "pending" && next.createState !== "uncertain") {
+        // Any recorded attemptedDatabaseId without a pageId MUST reconcile before retrying
+        if (next.attemptedDatabaseId.length > 0) {
+            next.createState = "uncertain";
+        } else if (next.createState !== "pending" && next.createState !== "uncertain") {
             next.createState = "pending";
         }
         if (next.createState === "uncertain" && !next.attemptedDatabaseId && next.databaseId) {
-            next.attemptedDatabaseId = extractDatabaseId(next.databaseId) || next.databaseId;
+            next.attemptedDatabaseId = next.databaseId;
         }
         if (next.syncStatus !== "pending_create" && next.syncStatus !== "error") {
             next.syncStatus = "pending_create";
@@ -1095,6 +1117,17 @@ function isSyncTargetBound(bound, current) {
         && String(bound.token || "").trim() === tok;
 }
 
+function databaseMatchesId(dbData, expectedDatabaseId) {
+    if (!dbData || typeof dbData !== "object") return false;
+    if (dbData.archived === true || dbData.in_trash === true) return false;
+    var expected = extractDatabaseId(expectedDatabaseId);
+    if (!expected) return false;
+    if (dbData.id !== undefined && dbData.id !== null && String(dbData.id).length > 0) {
+        return extractDatabaseId(dbData.id) === expected;
+    }
+    return true;
+}
+
 function pageBelongsToDatabase(pageData, expectedDatabaseId) {
     if (!pageData || typeof pageData !== "object") return false;
     if (pageData.archived === true || pageData.in_trash === true) return false;
@@ -1145,13 +1178,14 @@ function applyBoundedPaste(currentText, selStart, selEnd, pastedText, maxLength)
 }
 
 // -------------------------------------------------------------------------
-// Serialized Disk Persistence Coordinator (prevents overlapping FileView races)
+// Serialized Disk Persistence Coordinator (sequence-bound atomic writes)
 // -------------------------------------------------------------------------
 function createSerializedSaveQueue(deps) {
     var inFlight = null;
     var queued = null;
     var lastConfirmedText = null;
     var seqCounter = 0;
+    var skipsIdentical = Boolean(deps && deps.skipsIdenticalWrites);
 
     function fireCallbacks(list, ok, err) {
         if (!Array.isArray(list) || list.length === 0) return;
@@ -1174,9 +1208,10 @@ function createSerializedSaveQueue(deps) {
             });
             return;
         }
-        // Quickshell FileView.setText() with identical content does not emit saved;
-        // if this exact serialized text is already confirmed on disk, confirm asynchronously.
-        if (lastConfirmedText !== null && nextJob.text === lastConfirmedText) {
+        // Only bypass identical writes when backed by a transport (like FileView) that
+        // drops identical setText() without emitting saved. Real atomic fsync writers
+        // always write and confirm directly against disk.
+        if (skipsIdentical && lastConfirmedText !== null && nextJob.text === lastConfirmedText) {
             var okCbs = nextJob.callbacks;
             deps.scheduleNext(function() {
                 fireCallbacks(okCbs, true, "");
@@ -1188,14 +1223,18 @@ function createSerializedSaveQueue(deps) {
         inFlight = {
             seq: seq,
             text: nextJob.text,
-            callbacks: nextJob.callbacks
+            callbacks: nextJob.callbacks,
+            abort: null
         };
         if (typeof deps.startWatchdog === "function") {
             deps.startWatchdog(seq, function() {
                 onWatchdogTimeout(seq);
             });
         }
-        deps.writeText(nextJob.text);
+        var abortFn = deps.writeText(nextJob.text, seq);
+        if (inFlight && inFlight.seq === seq && typeof abortFn === "function") {
+            inFlight.abort = abortFn;
+        }
     }
 
     function markLoadedText(rawText) {
@@ -1213,7 +1252,7 @@ function createSerializedSaveQueue(deps) {
             return;
         }
         if (!inFlight) {
-            if (lastConfirmedText !== null && str === lastConfirmedText) {
+            if (skipsIdentical && lastConfirmedText !== null && str === lastConfirmedText) {
                 if (typeof callback === "function") {
                     deps.scheduleNext(function() {
                         callback(true, "");
@@ -1243,8 +1282,14 @@ function createSerializedSaveQueue(deps) {
         }
     }
 
-    function onWriteSucceeded() {
-        if (!inFlight) return;
+    function matchesInFlight(seq) {
+        if (!inFlight) return false;
+        if (seq !== undefined && seq !== null && inFlight.seq !== seq) return false;
+        return true;
+    }
+
+    function onWriteSucceeded(seq) {
+        if (!matchesInFlight(seq)) return;
         if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
         var finished = inFlight;
         inFlight = null;
@@ -1253,8 +1298,10 @@ function createSerializedSaveQueue(deps) {
         launchNext();
     }
 
-    function onWriteFailed(errMsg) {
-        if (!inFlight) return;
+    function onWriteFailed(seqOrErr, maybeErr) {
+        var seq = (typeof seqOrErr === "number") ? seqOrErr : null;
+        var errMsg = (typeof seqOrErr === "number") ? maybeErr : seqOrErr;
+        if (!matchesInFlight(seq)) return;
         if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
         var finished = inFlight;
         inFlight = null;
@@ -1269,8 +1316,24 @@ function createSerializedSaveQueue(deps) {
         var finished = inFlight;
         inFlight = null;
         lastConfirmedText = null;
+        if (typeof finished.abort === "function") {
+            try { finished.abort(); } catch (e) {}
+        }
         fireCallbacks(finished.callbacks, false, "Timed out saving local sync state");
         launchNext();
+    }
+
+    function abortAll() {
+        if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
+        var cur = inFlight;
+        var pending = queued;
+        inFlight = null;
+        queued = null;
+        if (cur && typeof cur.abort === "function") {
+            try { cur.abort(); } catch (e) {}
+        }
+        if (cur) fireCallbacks(cur.callbacks, false, "Aborted");
+        if (pending) fireCallbacks(pending.callbacks, false, "Aborted");
     }
 
     return {
@@ -1278,7 +1341,8 @@ function createSerializedSaveQueue(deps) {
         enqueue: enqueue,
         onWriteSucceeded: onWriteSucceeded,
         onWriteFailed: onWriteFailed,
-        onWatchdogTimeout: onWatchdogTimeout
+        onWatchdogTimeout: onWatchdogTimeout,
+        abortAll: abortAll
     };
 }
 
@@ -1288,6 +1352,7 @@ function createSerializedSaveQueue(deps) {
 function createSyncController(deps) {
     var activeSyncAbort = null;
     var activeSetupAbort = null;
+    var activeTipAbort = null;
     var syncPendingAgain = false;
     var syncPendingManual = false;
     var setupRunId = 0;
@@ -1326,6 +1391,11 @@ function createSyncController(deps) {
             var fn = activeSetupAbort;
             activeSetupAbort = null;
             try { fn(); } catch (e) {}
+        }
+        if (activeTipAbort) {
+            var tipFn = activeTipAbort;
+            activeTipAbort = null;
+            try { tipFn(); } catch (e) {}
         }
         if (state().busy) {
             deps.setBusy(false);
@@ -1416,7 +1486,7 @@ function createSyncController(deps) {
                     activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
                         activeSyncAbort = null;
                         if (!isBound()) return;
-                        if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                        if (sRes && sRes.ok && databaseMatchesId(sRes.data, startDbId)) {
                             deps.applySchema(sRes.data);
                             sendCreate(latest);
                             return;
@@ -1484,7 +1554,7 @@ function createSyncController(deps) {
                     return;
                 }
 
-                // Re-verify item & destination integrity right before dispatching POST /pages
+                // Re-verify item, destination, and Sync ID schema integrity right before dispatching POST /pages
                 var prepared = findQueueItem(latest.id);
                 if (!prepared || prepared.pageId || prepared.createState !== "uncertain" || prepared.databaseId !== startDbId) {
                     step();
@@ -1495,10 +1565,36 @@ function createSyncController(deps) {
                     stopPass(false);
                     return;
                 }
+                cur = state();
+                var activeSyncIdCol = resolveSyncIdColumn(cur.schema);
+                var cleanClientId = normalizeClientSessionId(prepared.clientSessionId);
+                if (!activeSyncIdCol || !cleanClientId) {
+                    failedThisPass[prepared.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                        ok: false,
+                        definiteRejection: true,
+                        manualRetryOnly: true,
+                        error: !activeSyncIdCol
+                            ? "Sync ID column is missing in Notion — click Setup Database to add it before syncing."
+                            : "Session is missing a valid Sync ID — kept local to avoid duplicates."
+                    }));
+                    stopPass(false);
+                    return;
+                }
                 var hadAnnotation = Boolean((prepared.description && prepared.description.length > 0)
                     || (prepared.confidence && prepared.confidence.length > 0));
-                cur = state();
                 var createPayload = buildCreatePagePayload(startDbId, prepared, cur.schema, cur.columnNames);
+                if (!createPayload.properties || !createPayload.properties[activeSyncIdCol]) {
+                    failedThisPass[prepared.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                        ok: false,
+                        definiteRejection: true,
+                        manualRetryOnly: true,
+                        error: "Sync ID could not be attached to Notion payload — kept local to avoid duplicates."
+                    }));
+                    stopPass(false);
+                    return;
+                }
 
                 activeSyncAbort = deps.request("POST", "/pages", createPayload, bound.token, function(res) {
                     activeSyncAbort = null;
@@ -1507,7 +1603,8 @@ function createSyncController(deps) {
                         return;
                     }
                     if (res && res.ok) {
-                        var resPageId = extractDatabaseId(res.data && res.data.id);
+                        var validPage = pageBelongsToDatabase(res.data, startDbId);
+                        var resPageId = validPage ? extractDatabaseId(res.data && res.data.id) : "";
                         deps.setQueue(markSyncResult(state().queue, prepared.id, {
                             ok: true,
                             pageId: resPageId,
@@ -1527,7 +1624,7 @@ function createSyncController(deps) {
                         activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
                             activeSyncAbort = null;
                             if (!isBound()) return;
-                            if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                            if (sRes && sRes.ok && databaseMatchesId(sRes.data, startDbId)) {
                                 deps.applySchema(sRes.data);
                                 deps.setQueue(markSyncResult(state().queue, prepared.id, {
                                     ok: false,
@@ -1620,6 +1717,28 @@ function createSyncController(deps) {
                 activeSyncAbort = deps.request("POST", "/databases/" + startDbId + "/query", queryBody, bound.token, function(qRes) {
                     activeSyncAbort = null;
                     if (!isBound()) return;
+                    // If the Sync ID column was renamed in Notion, refresh schema once via property ID and re-query
+                    if (qRes && !qRes.ok && !qRes.uncertain && qRes.status === 400 && !schemaRefreshedThisPass) {
+                        schemaRefreshedThisPass = true;
+                        activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                            activeSyncAbort = null;
+                            if (!isBound()) return;
+                            if (!sRes || !sRes.ok || !databaseMatchesId(sRes.data, startDbId)) {
+                                failedThisPass[item.id] = true;
+                                deps.setQueue(markSyncResult(state().queue, item.id, {
+                                    ok: false,
+                                    uncertain: true,
+                                    manualRetryOnly: true,
+                                    error: "Could not inspect Notion database to verify uncertain session (" + ((sRes && sRes.error) || "database unavailable") + ") — kept local to avoid duplicates."
+                                }));
+                                stopPass(false);
+                                return;
+                            }
+                            var refreshed = deps.applySchema(sRes.data);
+                            runQueryWithColumn(resolveSyncIdColumn(refreshed));
+                        });
+                        return;
+                    }
                     var verdict = evaluateReconcileResponse(qRes, startDbId, item.clientSessionId, colName);
                     if (verdict.outcome === "found") {
                         // Already committed in Notion: adopt pageId, mark synced, NEVER call POST /pages
@@ -1655,7 +1774,7 @@ function createSyncController(deps) {
                 activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
                     activeSyncAbort = null;
                     if (!isBound()) return;
-                    if (!sRes || !sRes.ok || !sRes.data || sRes.data.archived || sRes.data.in_trash) {
+                    if (!sRes || !sRes.ok || !databaseMatchesId(sRes.data, startDbId)) {
                         failedThisPass[item.id] = true;
                         deps.setQueue(markSyncResult(state().queue, item.id, {
                             ok: false,
@@ -1698,7 +1817,7 @@ function createSyncController(deps) {
                 activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
                     activeSyncAbort = null;
                     if (!isBound()) return;
-                    if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                    if (sRes && sRes.ok && databaseMatchesId(sRes.data, startDbId)) {
                         deps.applySchema(sRes.data);
                         sendCreate(item);
                         return;
@@ -1727,7 +1846,7 @@ function createSyncController(deps) {
             deps.setStatus("Paste your Notion integration token first.", true);
             return;
         }
-        if (!String(s.databaseId || "").trim()) {
+        if (!extractDatabaseId(s.databaseId)) {
             deps.setStatus("Invalid page or database link/ID.", true);
             return;
         }
@@ -1785,7 +1904,7 @@ function createSyncController(deps) {
     function setupColumns(seedTags, tagColorFn) {
         var s = state();
         if (s.busy) return;
-        if (!s.configured) {
+        if (!s.configured || !extractDatabaseId(s.databaseId)) {
             deps.setStatus("Enter token and page or database link first.", true);
             return;
         }
@@ -1797,19 +1916,33 @@ function createSyncController(deps) {
 
         function createDatabaseInPage(parentPageId, isReplacement) {
             if (!isBound()) return;
+            var cleanParentId = extractDatabaseId(parentPageId);
+            if (!cleanParentId) {
+                deps.setBusy(false);
+                deps.setStatus("Invalid Notion parent page ID.", true);
+                return;
+            }
             deps.setStatus("Creating \"Study Tracker\" database in page…", false);
-            var createBody = buildCreateDatabasePayload(parentPageId, boundColumns, seedTags, tagColorFn);
+            var createBody = buildCreateDatabasePayload(cleanParentId, boundColumns, seedTags, tagColorFn);
             activeSetupAbort = deps.request("POST", "/databases", createBody, bound.token, function(cRes) {
                 activeSetupAbort = null;
                 if (!isBound()) return;
                 deps.setBusy(false);
-                if (!cRes || !cRes.ok || !cRes.data || !cRes.data.id) {
+                if (!cRes || !cRes.ok || !cRes.data) {
                     deps.setStatus((cRes && cRes.error) || "Failed to create database", true);
                     return;
                 }
-                var newDbId = extractDatabaseId(cRes.data.id) || String(cRes.data.id);
+                var newDbId = extractDatabaseId(cRes.data.id);
+                if (!newDbId) {
+                    deps.setStatus("Notion returned an invalid database ID.", true);
+                    return;
+                }
+                var rawUrl = (typeof cRes.data.url === "string" && cRes.data.url.length <= 512)
+                    ? cRes.data.url.trim()
+                    : "";
+                var safeInput = (rawUrl && extractDatabaseId(rawUrl) === newDbId) ? rawUrl : newDbId;
                 // Require fresh sync consent before logging to a newly created or replacement database
-                deps.switchToCreatedDatabase(newDbId, cRes.data.url || newDbId);
+                deps.switchToCreatedDatabase(newDbId, safeInput);
                 var created = deps.applySchema(cRes.data);
                 deps.setStatus(
                     (isReplacement ? "Created replacement \"" : "Created \"")
@@ -1817,8 +1950,10 @@ function createSyncController(deps) {
                     false
                 );
                 if (deps.onSetupSucceeded) deps.onSetupSucceeded();
-                // Best-effort onboarding tip right below the inline database
-                deps.request("PATCH", "/blocks/" + parentPageId + "/children", buildTipCalloutPayload(), bound.token, function() {});
+                // Tracked best-effort onboarding tip right below the inline database (aborted on token change / teardown)
+                activeTipAbort = deps.request("PATCH", "/blocks/" + cleanParentId + "/children", buildTipCalloutPayload(), bound.token, function() {
+                    activeTipAbort = null;
+                });
             });
         }
 

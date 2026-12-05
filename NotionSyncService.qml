@@ -32,6 +32,7 @@ Singleton {
     // Multi-monitor lifecycle tracking
     property int activeWidgetCount: 0
     property bool _storageInitialized: false
+    property bool _storageSecured: false
     property var _controller: null
     property var _queueSaver: null
     property var _recoveredSessionKeys: ({})
@@ -103,12 +104,22 @@ Singleton {
     readonly property string queuePath: dataDir + "/notion-queue.json"
     readonly property string historyDataPath: dataDir + "/data.json"
 
-    // Constant POSIX sh pipeline: secrets/URL/body are passed only via curl -K - stdin.
+    // Constant POSIX sh pipeline: -q disables ~/.curlrc so user config cannot weaken
+    // TLS/redirects or alter output; secrets/URL/body pass only via curl -K - stdin.
     // head -c enforces a hard byte cap even on chunked responses without Content-Length.
     readonly property string httpPipelineCmd:
-        "curl -sS --no-buffer --proto =https --proto-redir =https --max-redirs 0 "
+        "curl -q -sS --no-buffer --proto =https --proto-redir =https --max-redirs 0 "
         + "--connect-timeout 10 --max-time 15 --max-filesize \"$1\" -K - 2>/dev/null "
         + "| head -c \"$2\""
+
+    // Constant POSIX sh atomic write-ahead pipeline for notion-queue.json:
+    // umask 077 + mktemp + dd conv=fsync + chmod 600 + atomic mv into place.
+    readonly property string atomicQueueWriteCmd:
+        "umask 077 && tmp=$(mktemp \"$1.tmp.XXXXXX\") && "
+        + "trap 'rm -f \"$tmp\"' EXIT HUP INT TERM && "
+        + "dd of=\"$tmp\" conv=fsync status=none && "
+        + "chmod 600 \"$tmp\" && mv -f \"$tmp\" \"$1\" && "
+        + "trap - EXIT HUP INT TERM"
 
     Process {
         id: ensureStorageProc
@@ -119,9 +130,11 @@ Singleton {
         ]
         onExited: function(exitCode) {
             if (exitCode === 0) {
+                service._storageSecured = true
                 notionConfigFile.path = service.configPath
                 notionQueueFile.path = service.queuePath
             } else {
+                service._storageSecured = false
                 console.warn("StudyTracker: failed to secure Notion storage permissions (exit code " + exitCode + ")")
                 service.statusIsError = true
                 service.statusMessage = "Could not secure Notion storage permissions."
@@ -238,18 +251,81 @@ Singleton {
             service._applyPendingLegacyMigration()
             service._onStorageReady()
         }
-        onSaved: {
-            service._ensureQueueSaver().onWriteSucceeded()
-        }
-        onSaveFailed: function(error) {
-            console.warn("StudyTracker: notion-queue.json save failed with error:", error)
-            service._ensureQueueSaver().onWriteFailed("disk write error " + error)
+    }
+
+    // Per-write sequence-bound atomic fsync writer for notion-queue.json.
+    // Eliminates FileView stale-signal races and guarantees disk commit before POST /pages.
+    Component {
+        id: atomicQueueWriteComp
+
+        QtObject {
+            id: job
+
+            property int seq: 0
+            property string targetPath: ""
+            property string payloadText: ""
+            property string writeCmd: ""
+            property bool done: false
+            property bool aborted: false
+
+            property Process proc: Process {
+                stdinEnabled: true
+                onStarted: {
+                    if (job.aborted || job.done) {
+                        running = false
+                        return
+                    }
+                    if (stdinEnabled) {
+                        write(job.payloadText)
+                        job.payloadText = ""
+                        stdinEnabled = false
+                    }
+                }
+                onExited: function(exitCode) {
+                    if (job.aborted || job.done) {
+                        job.cleanup()
+                        return
+                    }
+                    job.done = true
+                    if (exitCode === 0) {
+                        service._ensureQueueSaver().onWriteSucceeded(job.seq)
+                    } else {
+                        console.warn("StudyTracker: notion-queue.json atomic write failed (exit code " + exitCode + ")")
+                        service._ensureQueueSaver().onWriteFailed(job.seq, "disk write error " + exitCode)
+                    }
+                    job.cleanup()
+                }
+            }
+
+            function start() {
+                proc.command = [
+                    "timeout", "-k", "1", "5s",
+                    "sh", "-c", job.writeCmd,
+                    "sh", job.targetPath
+                ]
+                proc.running = true
+            }
+
+            function abort() {
+                if (aborted) return
+                aborted = true
+                done = true
+                payloadText = ""
+                if (proc.running) proc.running = false
+                cleanup()
+            }
+
+            function cleanup() {
+                Qt.callLater(function() {
+                    try { job.destroy() } catch (e) {}
+                })
+            }
         }
     }
 
     Timer {
         id: queueSaveWatchdog
-        interval: 5000
+        interval: 6000
         repeat: false
         property int pendingSeq: 0
         property var onTimeoutCb: null
@@ -674,7 +750,7 @@ Singleton {
     }
 
     function _saveConfigToDisk() {
-        if (!service.configReady) return
+        if (!service._storageSecured || !service.configReady || !notionConfigFile.path) return
         const payload = {
             enabled: service.enabled,
             token: service.token,
@@ -690,15 +766,29 @@ Singleton {
     function _ensureQueueSaver() {
         if (service._queueSaver) return service._queueSaver
         service._queueSaver = Notion.createSerializedSaveQueue({
-            isReady: function() { return service.queueReady },
-            writeText: function(text) {
-                Qt.callLater(function() {
-                    if (!service.queueReady) {
-                        service._ensureQueueSaver().onWriteFailed("Local queue storage is not ready")
-                        return
-                    }
-                    notionQueueFile.setText(text)
+            isReady: function() { return service._storageSecured && service.queueReady },
+            skipsIdenticalWrites: false,
+            writeText: function(text, seq) {
+                if (!service._storageSecured || !service.queueReady) {
+                    Qt.callLater(function() {
+                        service._ensureQueueSaver().onWriteFailed(seq, "Local queue storage is not ready")
+                    })
+                    return null
+                }
+                const jobObj = atomicQueueWriteComp.createObject(service, {
+                    seq: seq,
+                    targetPath: service.queuePath,
+                    payloadText: text,
+                    writeCmd: service.atomicQueueWriteCmd
                 })
+                if (!jobObj) {
+                    Qt.callLater(function() {
+                        service._ensureQueueSaver().onWriteFailed(seq, "Could not start atomic queue write")
+                    })
+                    return null
+                }
+                jobObj.start()
+                return function() { jobObj.abort() }
             },
             startWatchdog: function(seq, onTimeout) {
                 queueSaveWatchdog.pendingSeq = seq
@@ -724,6 +814,9 @@ Singleton {
 
     Component.onDestruction: {
         queueSaveWatchdog.stop()
+        if (service._queueSaver) {
+            service._queueSaver.abortAll()
+        }
         if (service._controller) {
             service._controller.invalidateSync(true)
         }
@@ -799,9 +892,10 @@ Singleton {
     // -------------------------------------------------------------------------
     function saveConfig(updates) {
         if (!updates) return
-        // Allow explicit credential re-entry to recover from a corrupt notion.json
-        if ((typeof updates.token === "string" && updates.token.trim().length > 0)
-            || (typeof updates.databaseInput === "string" && updates.databaseInput.trim().length > 0)) {
+        // Allow explicit credential re-entry to recover from a corrupt notion.json once storage is secured
+        if (service._storageSecured
+            && ((typeof updates.token === "string" && updates.token.trim().length > 0)
+                || (typeof updates.databaseInput === "string" && updates.databaseInput.trim().length > 0))) {
             service.configReady = true
         }
         let consentChanged = false
@@ -818,6 +912,10 @@ Singleton {
             if (nextToken !== service.token) {
                 service.token = nextToken
                 targetChanged = true
+                if (typeof updates.enabled !== "boolean" && service.enabled) {
+                    service.enabled = false
+                    consentChanged = true
+                }
             }
         }
         if (typeof updates.databaseInput === "string") {
@@ -833,15 +931,16 @@ Singleton {
                 }
             }
         }
-        if (consentChanged || targetChanged) {
-            service._ensureController().invalidateSync(targetChanged)
-        }
         if (typeof updates.minMinutes === "number") {
             service.minMinutes = Math.max(1, Math.min(180, Math.round(updates.minMinutes)))
         }
         if (updates.columnNames && typeof updates.columnNames === "object") {
             service.columnNames = Notion.normalizeColumnNames(updates.columnNames)
             service.schema = null
+            targetChanged = true
+        }
+        if (consentChanged || targetChanged) {
+            service._ensureController().invalidateSync(targetChanged)
         }
         service._saveConfigToDisk()
     }
