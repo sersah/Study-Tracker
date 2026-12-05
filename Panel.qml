@@ -3,10 +3,11 @@ import QtQuick.Layouts
 import QtQuick.Controls
 import qs.Commons
 import qs.Commons as Commons
-import qs.Ui
+import qs.Ui as Ui
+import "."
 import "Model.js" as Model
 
-Panel {
+Ui.Panel {
     id: root
     moduleName: "io.github.sersah.study-tracker"
     manageIpc: false
@@ -182,7 +183,7 @@ Panel {
             if (root.currentTab === 0) root.visitedTab0 = true
             else if (root.currentTab === 1) root.visitedTab1 = true
             Qt.callLater(root.scrollToCurrent)
-            if (root.w) root.w.syncNotionQueue()
+            NotionSyncService.syncQueue(false)
         } else {
             if (root.w && root.activeColorTarget.length > 0 && root.activeColorTarget !== "__new__") {
                 root.w.saveToDisk()
@@ -309,7 +310,7 @@ Panel {
     // =========================================================================
     // Panel
     // =========================================================================
-    KeyboardPanel {
+    Ui.KeyboardPanel {
         id: panel
         anchorItem: root.anchorItem
         owner: root.hostWidget || root
@@ -319,7 +320,7 @@ Panel {
         contentWidth: panel.fittedContentWidth(root.panelWidth)
         contentHeight: panel.fittedContentHeight(root.panelInnerHeight)
 
-        PanelKeyCatcher {
+        Ui.PanelKeyCatcher {
             id: keyCatcher
             anchors.fill: parent
             blocked: root.tagMenuOpen
@@ -369,8 +370,8 @@ Panel {
                     Rectangle {
                         id: notionTabBtn
                         readonly property bool sel: root.currentTab === 2
-                        readonly property int unannotated: root.w ? root.w.notionUnannotatedCount : 0
-                        readonly property int syncErrors: root.w ? root.w.notionErrorCount : 0
+                        readonly property int unannotated: NotionSyncService.unannotatedCount
+                        readonly property int syncErrors: NotionSyncService.errorCount
                         readonly property color iconColor: sel ? Commons.Color.accent : Qt.darker(root.fg, 1.35)
 
                         Layout.preferredWidth: Style.space(34)
@@ -459,7 +460,7 @@ Panel {
                             onClicked: root.setTab(2)
                         }
 
-                        PanelToolTip {
+                        Ui.PanelToolTip {
                             visible: notionTabMouse.containsMouse
                             text: notionTabBtn.syncErrors > 0
                                 ? ("Notion Sync · " + notionTabBtn.syncErrors + " failed")
@@ -574,6 +575,7 @@ Panel {
                                                         anchors.verticalCenter: parent.verticalCenter
                                                         width: Math.min(implicitWidth, Style.space(96))
                                                         elide: Text.ElideRight
+                                                        textFormat: Text.PlainText
                                                         text: root.activeTag
                                                         font.family: Style.font.family
                                                         font.pixelSize: Style.font.body
@@ -768,7 +770,7 @@ Panel {
                                                 onClicked: root.pomodoroSettingsOpen = !root.pomodoroSettingsOpen
                                             }
 
-                                            PanelToolTip {
+                                            Ui.PanelToolTip {
                                                 visible: pomoGearMouse.containsMouse
                                                 text: "Adjust Pomodoro duration (Focus & Breaks)"
                                             }
@@ -937,7 +939,7 @@ Panel {
                                                         onClicked: if (root.w) root.w.playAlertSound("work", true)
                                                     }
 
-                                                    PanelToolTip {
+                                                    Ui.PanelToolTip {
                                                         visible: prevWorkMouse.containsMouse
                                                         text: "Preview focus-end sound"
                                                     }
@@ -965,7 +967,7 @@ Panel {
                                                         onClicked: if (root.w) root.w.playAlertSound("break", true)
                                                     }
 
-                                                    PanelToolTip {
+                                                    Ui.PanelToolTip {
                                                         visible: prevBreakMouse.containsMouse
                                                         text: "Preview break-end sound"
                                                     }
@@ -999,7 +1001,7 @@ Panel {
                                                         onClicked: if (root.w) root.w.setAlertConfig({ stickyAlertsEnabled: !root.w.stickyAlertsEnabled })
                                                     }
 
-                                                    PanelToolTip {
+                                                    Ui.PanelToolTip {
                                                         visible: stickyToggleMouse.containsMouse
                                                         text: "Keep end-of-timer notifications on screen until dismissed"
                                                     }
@@ -1089,7 +1091,7 @@ Panel {
                                                 onClicked: if (root.w) root.w.resetTimer()
                                             }
 
-                                            PanelToolTip {
+                                            Ui.PanelToolTip {
                                                 visible: resetMouse.containsMouse
                                                 text: "Reset (r)"
                                             }
@@ -1157,7 +1159,7 @@ Panel {
                                                     }
                                                 }
 
-                                                PanelToolTip {
+                                                Ui.PanelToolTip {
                                                     visible: scrollLeftMouse.containsMouse
                                                     text: "View earlier months"
                                                 }
@@ -1194,7 +1196,7 @@ Panel {
                                                     }
                                                 }
 
-                                                PanelToolTip {
+                                                Ui.PanelToolTip {
                                                     visible: scrollRightMouse.containsMouse
                                                     text: "View later months"
                                                 }
@@ -1231,7 +1233,7 @@ Panel {
                                                     }
                                                 }
 
-                                                PanelToolTip {
+                                                Ui.PanelToolTip {
                                                     visible: todayMouse.containsMouse
                                                     text: "Jump to current months / Today"
                                                 }

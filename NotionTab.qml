@@ -1,17 +1,16 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "."
 import "Notion.js" as Notion
 
-// Tab 3: Notion session annotation queue & connection setup.
+// Tab 3: Notion session logs, local post-sync annotations & connection setup.
 Flickable {
     id: notionTab
     required property var panel
 
-    readonly property var w: panel ? panel.w : null
     readonly property color fg: panel ? panel.fg : Commons.Color.foreground
     readonly property color dim: panel ? panel.dim : Qt.darker(Commons.Color.foreground, 1.5)
     readonly property color faint: panel ? panel.faint : Qt.darker(Commons.Color.foreground, 2.2)
@@ -19,7 +18,7 @@ Flickable {
     readonly property color surfaceHover: panel ? panel.surfaceHover : Qt.rgba(1, 1, 1, 0.09)
     readonly property color hairline: panel ? panel.hairline : Qt.rgba(1, 1, 1, 0.10)
 
-    property bool setupExpanded: !(w && w.notionConfigured)
+    property bool setupExpanded: !NotionSyncService.configured
     property bool showToken: false
     property bool showColumnOverrides: false
     property int focusedCardFields: 0
@@ -63,32 +62,32 @@ Flickable {
     }
 
     function syncUnannotatedModel() {
-        var q = (w && Array.isArray(w.notionQueue)) ? w.notionQueue : []
-        var items = []
-        var idSet = Object.create(null)
-        for (var i = 0; i < q.length; i++) {
+        const q = Array.isArray(NotionSyncService.queue) ? NotionSyncService.queue : []
+        const items = []
+        const idSet = Object.create(null)
+        for (let i = 0; i < q.length; i++) {
             if (q[i] && !q[i].annotated) {
                 items.push(q[i])
                 idSet[q[i].id] = true
             }
         }
         // Remove rows no longer present
-        for (var r = unannotatedModel.count - 1; r >= 0; r--) {
+        for (let r = unannotatedModel.count - 1; r >= 0; r--) {
             if (!idSet[unannotatedModel.get(r).itemId]) {
                 unannotatedModel.remove(r)
             }
         }
         // Insert, move, or update existing rows in-place so active TextFields keep focus
-        for (var idx = 0; idx < items.length; idx++) {
-            var it = items[idx]
-            var found = -1
-            for (var j = idx; j < unannotatedModel.count; j++) {
+        for (let idx = 0; idx < items.length; idx++) {
+            const it = items[idx]
+            let found = -1
+            for (let j = idx; j < unannotatedModel.count; j++) {
                 if (unannotatedModel.get(j).itemId === it.id) {
                     found = j
                     break
                 }
             }
-            var rowObj = {
+            const rowObj = {
                 itemId: String(it.id || ""),
                 tag: String(it.tag || "General"),
                 durationSeconds: Number(it.durationSeconds || 0),
@@ -96,6 +95,8 @@ Flickable {
                 endIso: String(it.endIso || ""),
                 description: String(it.description || ""),
                 confidence: String(it.confidence || ""),
+                synced: Boolean(it.pageId || it.createState === "synced"),
+                createState: String(it.createState || "pending"),
                 syncStatus: String(it.syncStatus || "pending_create"),
                 lastError: String(it.lastError || "")
             }
@@ -103,8 +104,9 @@ Flickable {
                 unannotatedModel.insert(idx, rowObj)
             } else {
                 if (found !== idx) unannotatedModel.move(found, idx, 1)
-                var cur = unannotatedModel.get(idx)
-                for (var k in rowObj) {
+                const cur = unannotatedModel.get(idx)
+                for (const k in rowObj) {
+                    if (!Object.prototype.hasOwnProperty.call(rowObj, k)) continue
                     if (cur[k] !== rowObj[k]) {
                         unannotatedModel.setProperty(idx, k, rowObj[k])
                     }
@@ -113,44 +115,47 @@ Flickable {
         }
     }
 
+    // Only unsynced creates waiting to reach Notion (post-create local notes never retry Notion updates)
     readonly property var backgroundSyncItems: {
-        var q = (w && Array.isArray(w.notionQueue)) ? w.notionQueue : []
-        var out = []
-        for (var i = 0; i < q.length; i++) {
-            if (q[i] && q[i].annotated && q[i].syncStatus !== "synced") out.push(q[i])
+        const q = Array.isArray(NotionSyncService.queue) ? NotionSyncService.queue : []
+        const out = []
+        for (let i = 0; i < q.length; i++) {
+            const it = q[i]
+            if (it && !it.pageId && it.createState !== "synced" && it.annotated && it.syncStatus !== "synced") {
+                out.push(it)
+            }
         }
         return out
     }
 
     readonly property bool hasBackgroundErrors: {
-        for (var i = 0; i < backgroundSyncItems.length; i++) {
+        for (let i = 0; i < backgroundSyncItems.length; i++) {
             if (backgroundSyncItems[i] && backgroundSyncItems[i].syncStatus === "error") return true
         }
         return false
     }
 
     function getDraft(id, fallbackDesc, fallbackConf) {
-        var d = notionTab.drafts[id]
+        const d = notionTab.drafts[id]
         if (d) return d
         return { description: fallbackDesc || "", confidence: fallbackConf || "" }
     }
 
     function setDraft(id, description, confidence) {
-        var next = Object.assign({}, notionTab.drafts)
+        const next = Object.assign({}, notionTab.drafts)
         next[id] = { description: description || "", confidence: confidence || "" }
         notionTab.drafts = next
     }
 
     function clearDraft(id) {
         if (!notionTab.drafts[id]) return
-        var next = Object.assign({}, notionTab.drafts)
+        const next = Object.assign({}, notionTab.drafts)
         delete next[id]
         notionTab.drafts = next
     }
 
     function commitCredentials() {
-        if (!w) return
-        w.saveNotionConfig({
+        NotionSyncService.saveConfig({
             token: tokenField.text,
             databaseInput: dbField.text
         })
@@ -163,33 +168,32 @@ Flickable {
         return Commons.Color.accent
     }
 
-    function syncFieldsFromWidget() {
-        if (!w) return
-        if (!tokenField.activeFocus && tokenField.text !== w.notionToken) {
-            tokenField.text = w.notionToken
+    function syncFieldsFromService() {
+        if (!tokenField.activeFocus && tokenField.text !== NotionSyncService.token) {
+            tokenField.text = NotionSyncService.token
         }
-        if (!dbField.activeFocus && dbField.text !== w.notionDatabaseInput) {
-            dbField.text = w.notionDatabaseInput
+        if (!dbField.activeFocus && dbField.text !== NotionSyncService.databaseInput) {
+            dbField.text = NotionSyncService.databaseInput
         }
     }
 
     Connections {
-        target: notionTab.w
-        function onNotionTokenChanged() { notionTab.syncFieldsFromWidget() }
-        function onNotionDatabaseInputChanged() { notionTab.syncFieldsFromWidget() }
-        function onNotionQueueChanged() { notionTab.syncUnannotatedModel() }
-        function onNotionEnabledChanged() {
-            if (notionTab.w && notionTab.w.notionEnabled) notionTab.stopSyncPulse()
+        target: NotionSyncService
+        function onTokenChanged() { notionTab.syncFieldsFromService() }
+        function onDatabaseInputChanged() { notionTab.syncFieldsFromService() }
+        function onQueueChanged() { notionTab.syncUnannotatedModel() }
+        function onEnabledChanged() {
+            if (NotionSyncService.enabled) notionTab.stopSyncPulse()
         }
-        function onNotionSetupSucceeded() {
-            if (notionTab.w && !notionTab.w.notionEnabled && notionTab.setupExpanded && notionTab.visible) {
+        function onSetupSucceeded() {
+            if (!NotionSyncService.enabled && notionTab.setupExpanded && notionTab.visible) {
                 syncPulseAnim.restart()
             }
         }
-        function onNotionConfigReadyChanged() {
-            if (notionTab.w && notionTab.w.notionConfigReady) {
-                notionTab.syncFieldsFromWidget()
-                notionTab.setupExpanded = !notionTab.w.notionConfigured
+        function onConfigReadyChanged() {
+            if (NotionSyncService.configReady) {
+                notionTab.syncFieldsFromService()
+                notionTab.setupExpanded = !NotionSyncService.configured
             }
         }
     }
@@ -205,10 +209,10 @@ Flickable {
     }
 
     Component.onCompleted: {
-        syncFieldsFromWidget()
+        syncFieldsFromService()
         syncUnannotatedModel()
-        if (w && w.notionConfigReady) {
-            setupExpanded = !w.notionConfigured
+        if (NotionSyncService.configReady) {
+            setupExpanded = !NotionSyncService.configured
         }
     }
 
@@ -224,7 +228,7 @@ Flickable {
         spacing: Style.space(12)
 
         // =====================================================================
-        // 1. UNANNOTATED SESSIONS QUEUE
+        // 1. SESSION LOGS & LOCAL NOTES
         // =====================================================================
         Rectangle {
             width: parent.width
@@ -248,6 +252,7 @@ Flickable {
                     spacing: Style.space(6)
 
                     Text {
+                        textFormat: Text.PlainText
                         text: "SESSION LOGS"
                         font.family: Style.font.family
                         font.pixelSize: Style.font.bodySmall
@@ -266,6 +271,7 @@ Flickable {
                         Text {
                             id: countBadgeTxt
                             anchors.centerIn: parent
+                            textFormat: Text.PlainText
                             text: "" + unannotatedModel.count
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption * 0.9
@@ -276,12 +282,12 @@ Flickable {
 
                     Item { Layout.fillWidth: true }
 
-                    // Sync / Retry status pill
+                    // Sync / Retry status pill (for unsynced session creates only)
                     Rectangle {
-                        visible: Boolean(notionTab.w && notionTab.w.notionConfigured && notionTab.w.notionEnabled)
-                        readonly property bool isSyncing: Boolean(notionTab.w && notionTab.w.notionSyncInFlight)
-                        readonly property int errCount: notionTab.w ? notionTab.w.notionErrorCount : 0
-                        readonly property int pendCount: notionTab.w ? notionTab.w.notionPendingSyncCount : 0
+                        visible: NotionSyncService.configured && NotionSyncService.enabled
+                        readonly property bool isSyncing: NotionSyncService.syncInFlight
+                        readonly property int errCount: NotionSyncService.errorCount
+                        readonly property int pendCount: NotionSyncService.pendingSyncCount
                         readonly property bool clickable: !isSyncing && (errCount > 0 || pendCount > 0)
 
                         implicitWidth: syncPillText.implicitWidth + Style.space(12)
@@ -302,6 +308,7 @@ Flickable {
                         Text {
                             id: syncPillText
                             anchors.centerIn: parent
+                            textFormat: Text.PlainText
                             text: parent.isSyncing
                                 ? "↻ Syncing…"
                                 : (parent.errCount > 0
@@ -320,7 +327,7 @@ Flickable {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: parent.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
-                            onClicked: if (parent.clickable && notionTab.w) notionTab.w.syncNotionQueue(true)
+                            onClicked: if (parent.clickable) NotionSyncService.syncQueue(true)
                         }
                     }
                 }
@@ -330,11 +337,12 @@ Flickable {
                     visible: unannotatedModel.count === 0
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: !(notionTab.w && notionTab.w.notionConfigured)
-                        ? "Connect your Notion database below to log study sessions and add notes & confidence here."
-                        : (!(notionTab.w && notionTab.w.notionEnabled)
+                    textFormat: Text.PlainText
+                    text: !NotionSyncService.configured
+                        ? "Connect your Notion database below to log study sessions and keep notes & confidence here."
+                        : (!NotionSyncService.enabled
                             ? "Notion Sync is off. Turn it on in Notion Setup below to start logging sessions."
-                            : ("All caught up. Completed Pomodoros and sessions ≥ " + (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m will appear here."))
+                            : ("All caught up. Completed Pomodoros and sessions ≥ " + NotionSyncService.minMinutes + "m will appear here. Notes added after a session syncs are stored locally."))
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
                     color: notionTab.dim
@@ -356,6 +364,7 @@ Flickable {
                             : notionTab.hairline
 
                         readonly property string cardItemId: model.itemId
+                        readonly property bool cardSynced: model.synced
                         readonly property var currentDraft: notionTab.getDraft(cardItemId, model.description, model.confidence)
                         property string selectedConfidence: currentDraft.confidence
 
@@ -365,17 +374,16 @@ Flickable {
                         }
 
                         function submitCard() {
-                            if (!notionTab.w) return
-                            var desc = cardDescField.text.trim()
-                            var conf = card.selectedConfidence
+                            const desc = cardDescField.text.trim()
+                            const conf = card.selectedConfidence
                             cardDescField.focus = false
                             notionTab.releaseInputFocus()
                             notionTab.clearDraft(card.cardItemId)
                             if (desc.length === 0 && conf.length === 0) {
-                                notionTab.w.dismissNotionSession(card.cardItemId)
+                                NotionSyncService.dismissSession(card.cardItemId)
                                 return
                             }
-                            notionTab.w.annotateNotionSession(card.cardItemId, desc, conf)
+                            NotionSyncService.annotateSession(card.cardItemId, desc, conf)
                         }
 
                         Column {
@@ -410,6 +418,7 @@ Flickable {
                                 }
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: Notion.formatTimeShort(model.startIso) + "–" + Notion.formatTimeShort(model.endIso)
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption * 0.92
@@ -427,6 +436,7 @@ Flickable {
                                     Text {
                                         id: depthTxt
                                         anchors.centerIn: parent
+                                        textFormat: Text.PlainText
                                         text: Notion.sessionDepthLabel(model.durationSeconds)
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.caption * 0.85
@@ -443,13 +453,14 @@ Flickable {
 
                                     Text {
                                         anchors.centerIn: parent
-                                        text: model.syncStatus === "synced"
+                                        textFormat: Text.PlainText
+                                        text: model.synced
                                             ? "✓"
                                             : (model.syncStatus === "error" ? "!" : "↻")
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.bodySmall
                                         font.bold: true
-                                        color: model.syncStatus === "synced"
+                                        color: model.synced
                                             ? "#10b981"
                                             : (model.syncStatus === "error" ? "#ef4444" : Commons.Color.accent)
                                     }
@@ -462,11 +473,13 @@ Flickable {
 
                                     PanelToolTip {
                                         visible: statusIconMouse.containsMouse
-                                        text: model.syncStatus === "synced"
-                                            ? "Logged to Notion"
+                                        text: model.synced
+                                            ? "Logged to Notion — notes saved after sync stay local"
                                             : (model.syncStatus === "error"
                                                 ? ("Sync error: " + (model.lastError || "will retry"))
-                                                : "Queued for Notion sync")
+                                                : (model.createState === "uncertain"
+                                                    ? "Verifying session in Notion before retrying"
+                                                    : "Queued for Notion sync — notes will be included on create"))
                                     }
                                 }
 
@@ -479,6 +492,7 @@ Flickable {
 
                                     Text {
                                         anchors.centerIn: parent
+                                        textFormat: Text.PlainText
                                         text: "×"
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.body
@@ -493,22 +507,33 @@ Flickable {
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             notionTab.clearDraft(card.cardItemId)
-                                            if (!notionTab.w) return
-                                            if (model.syncStatus === "error") {
-                                                notionTab.w.discardNotionSession(card.cardItemId)
+                                            if (!model.synced && model.syncStatus === "error") {
+                                                NotionSyncService.discardSession(card.cardItemId)
                                             } else {
-                                                notionTab.w.dismissNotionSession(card.cardItemId)
+                                                NotionSyncService.dismissSession(card.cardItemId)
                                             }
                                         }
                                     }
 
                                     PanelToolTip {
                                         visible: dismissMouse.containsMouse
-                                        text: model.syncStatus === "error"
+                                        text: (!model.synced && model.syncStatus === "error")
                                             ? "Discard failed item"
-                                            : "Dismiss (fill in Notion later)"
+                                            : "Dismiss"
                                     }
                                 }
+                            }
+
+                            // Explicit local-only notice once the session page already exists in Notion
+                            Text {
+                                visible: model.synced
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                textFormat: Text.PlainText
+                                text: "Synced to Notion · Notes saved after sync are stored locally only."
+                                font.family: Style.font.family
+                                font.pixelSize: Style.font.caption * 0.88
+                                color: notionTab.dim
                             }
 
                             // Description input
@@ -517,7 +542,7 @@ Flickable {
                                 width: parent.width
                                 implicitHeight: Style.space(30)
                                 foreground: notionTab.fg
-                                placeholderText: "What did you study?"
+                                placeholderText: model.synced ? "Add a local study note…" : "What did you study?"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
                                 maximumLength: 500
@@ -561,6 +586,7 @@ Flickable {
                                             width: parent.width - Style.space(6)
                                             horizontalAlignment: Text.AlignHCenter
                                             elide: Text.ElideRight
+                                            textFormat: Text.PlainText
                                             text: modelData.name
                                             font.family: Style.font.family
                                             font.pixelSize: Style.font.caption * 0.9
@@ -583,7 +609,7 @@ Flickable {
 
                                 Rectangle {
                                     readonly property bool hasContent: cardDescField.text.trim().length > 0 || card.selectedConfidence.length > 0
-                                    Layout.preferredWidth: Style.space(54)
+                                    Layout.preferredWidth: card.cardSynced ? Style.space(76) : Style.space(54)
                                     Layout.preferredHeight: Style.space(26)
                                     radius: Style.space(6)
                                     color: hasContent
@@ -594,9 +620,10 @@ Flickable {
 
                                     Text {
                                         anchors.centerIn: parent
-                                        text: "Save"
+                                        textFormat: Text.PlainText
+                                        text: card.cardSynced ? "Save Local" : "Save"
                                         font.family: Style.font.family
-                                        font.pixelSize: Style.font.caption * 0.95
+                                        font.pixelSize: Style.font.caption * 0.92
                                         font.bold: true
                                         color: parent.hasContent ? Commons.Color.popups.background : notionTab.dim
                                     }
@@ -611,9 +638,9 @@ Flickable {
                                 }
                             }
 
-                            // Inline error line if sync failed
+                            // Inline error line if create sync failed
                             Text {
-                                visible: model.syncStatus === "error" && Boolean(model.lastError)
+                                visible: !model.synced && model.syncStatus === "error" && Boolean(model.lastError)
                                 width: parent.width
                                 wrapMode: Text.WordWrap
                                 textFormat: Text.PlainText
@@ -626,7 +653,7 @@ Flickable {
                     }
                 }
 
-                // Background retry banner (for already-annotated/dismissed items waiting to sync)
+                // Background retry banner (strictly for unsynced initial creates only)
                 Rectangle {
                     visible: notionTab.backgroundSyncItems.length > 0
                     width: parent.width
@@ -648,9 +675,9 @@ Flickable {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
-                            text: notionTab.backgroundSyncItems.length + " saved session"
+                            text: notionTab.backgroundSyncItems.length + " unsynced session"
                                 + (notionTab.backgroundSyncItems.length === 1 ? "" : "s")
-                                + " waiting to sync"
+                                + " waiting to create in Notion"
                                 + (notionTab.backgroundSyncItems[0] && notionTab.backgroundSyncItems[0].lastError
                                     ? (" (" + notionTab.backgroundSyncItems[0].lastError + ")")
                                     : "")
@@ -670,6 +697,7 @@ Flickable {
 
                             Text {
                                 anchors.centerIn: parent
+                                textFormat: Text.PlainText
                                 text: "Discard"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption * 0.9
@@ -682,7 +710,7 @@ Flickable {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: if (notionTab.w) notionTab.w.clearFailedNotionSessions()
+                                onClicked: NotionSyncService.clearFailedSessions()
                             }
                         }
 
@@ -696,6 +724,7 @@ Flickable {
 
                             Text {
                                 anchors.centerIn: parent
+                                textFormat: Text.PlainText
                                 text: "Retry"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption * 0.9
@@ -708,7 +737,156 @@ Flickable {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: if (notionTab.w) notionTab.w.syncNotionQueue(true)
+                                onClicked: NotionSyncService.syncQueue(true)
+                            }
+                        }
+                    }
+                }
+
+                // Saved post-create local annotations (strictly local, never patched to Notion)
+                Column {
+                    visible: NotionSyncService.localAnnotatedItems.length > 0
+                    width: parent.width
+                    spacing: Style.space(6)
+
+                    RowLayout {
+                        width: parent.width
+                        spacing: Style.space(6)
+
+                        Text {
+                            textFormat: Text.PlainText
+                            text: "LOCAL NOTES"
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.9
+                            font.bold: true
+                            font.letterSpacing: 0.5
+                            color: notionTab.dim
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            text: "· Saved locally after Notion sync"
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption * 0.88
+                            color: notionTab.faint
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    Repeater {
+                        model: NotionSyncService.localAnnotatedItems
+
+                        Rectangle {
+                            width: queueCol.width
+                            implicitHeight: localNoteCol.implicitHeight + Style.space(14)
+                            radius: Style.space(8)
+                            color: Qt.rgba(notionTab.fg.r, notionTab.fg.g, notionTab.fg.b, 0.03)
+                            border.width: 1
+                            border.color: notionTab.hairline
+
+                            Column {
+                                id: localNoteCol
+                                anchors.top: parent.top
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.margins: Style.space(7)
+                                spacing: Style.space(4)
+
+                                RowLayout {
+                                    width: parent.width
+                                    spacing: Style.space(6)
+
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: Notion.formatSessionTitle(modelData.tag, modelData.durationSeconds)
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.bodySmall
+                                        font.bold: true
+                                        color: notionTab.fg
+                                        elide: Text.ElideRight
+                                        Layout.maximumWidth: Style.space(170)
+                                    }
+
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: Notion.formatTimeShort(modelData.startIso) + "–" + Notion.formatTimeShort(modelData.endIso)
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.caption * 0.88
+                                        color: notionTab.dim
+                                    }
+
+                                    Rectangle {
+                                        visible: Boolean(modelData.confidence)
+                                        readonly property color cCol: notionTab.confidenceAccent(modelData.confidence)
+                                        implicitWidth: localConfTxt.implicitWidth + Style.space(8)
+                                        implicitHeight: Style.space(16)
+                                        radius: Style.space(4)
+                                        color: Qt.rgba(cCol.r, cCol.g, cCol.b, 0.16)
+
+                                        Text {
+                                            id: localConfTxt
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: String(modelData.confidence || "")
+                                            font.family: Style.font.family
+                                            font.pixelSize: Style.font.caption * 0.82
+                                            font.bold: true
+                                            color: parent.cCol
+                                        }
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+
+                                    Text {
+                                        textFormat: Text.PlainText
+                                        text: "Local"
+                                        font.family: Style.font.family
+                                        font.pixelSize: Style.font.caption * 0.82
+                                        color: notionTab.faint
+                                    }
+
+                                    Rectangle {
+                                        Layout.preferredWidth: Style.space(18)
+                                        Layout.preferredHeight: Style.space(18)
+                                        radius: Style.space(4)
+                                        color: removeLocalMouse.containsMouse ? notionTab.surfaceHover : "transparent"
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: "×"
+                                            font.family: Style.font.family
+                                            font.pixelSize: Style.font.bodySmall
+                                            font.bold: true
+                                            color: removeLocalMouse.containsMouse ? notionTab.fg : notionTab.dim
+                                        }
+
+                                        MouseArea {
+                                            id: removeLocalMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: NotionSyncService.discardSession(modelData.id)
+                                        }
+
+                                        PanelToolTip {
+                                            visible: removeLocalMouse.containsMouse
+                                            text: "Remove local note from list"
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    visible: Boolean(modelData.description)
+                                    width: parent.width
+                                    wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    text: String(modelData.description || "")
+                                    font.family: Style.font.family
+                                    font.pixelSize: Style.font.caption * 0.94
+                                    color: notionTab.dim
+                                }
                             }
                         }
                     }
@@ -741,6 +919,7 @@ Flickable {
                     spacing: Style.space(8)
 
                     Text {
+                        textFormat: Text.PlainText
                         text: "NOTION SETUP"
                         font.family: Style.font.family
                         font.pixelSize: Style.font.bodySmall
@@ -750,12 +929,12 @@ Flickable {
                     }
 
                     Text {
-                        visible: Boolean(notionTab.w && notionTab.w.notionConfigured)
+                        visible: NotionSyncService.configured
                         Layout.fillWidth: true
                         elide: Text.ElideRight
                         textFormat: Text.PlainText
-                        text: (notionTab.w && notionTab.w.notionSchema && notionTab.w.notionSchema.dbTitle)
-                            ? ("· " + notionTab.w.notionSchema.dbTitle)
+                        text: (NotionSyncService.schema && NotionSyncService.schema.dbTitle)
+                            ? ("· " + NotionSyncService.schema.dbTitle)
                             : "· Configured"
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption * 0.95
@@ -763,7 +942,7 @@ Flickable {
                     }
 
                     Item {
-                        visible: !(notionTab.w && notionTab.w.notionConfigured)
+                        visible: !NotionSyncService.configured
                         Layout.fillWidth: true
                     }
 
@@ -780,6 +959,7 @@ Flickable {
 
                         Text {
                             anchors.centerIn: parent
+                            textFormat: Text.PlainText
                             text: notionTab.setupExpanded ? "▴" : "⚙"
                             font.family: Style.font.family
                             font.pixelSize: Style.font.bodySmall
@@ -810,7 +990,7 @@ Flickable {
                         // Notion Sync toggle pill
                         Rectangle {
                             id: syncTogglePill
-                            readonly property bool on: Boolean(notionTab.w && notionTab.w.notionEnabled)
+                            readonly property bool on: NotionSyncService.enabled
                             property real pulseGlow: 0
                             implicitWidth: autoLogTxt.implicitWidth + Style.space(18)
                             implicitHeight: Style.space(26)
@@ -831,18 +1011,19 @@ Flickable {
                                 id: syncPulseAnim
                                 loops: 2
                                 ParallelAnimation {
-                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic }
-                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.0; to: 1.05; duration: 320; easing.type: Easing.OutCubic }
+                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 0; to: 1; duration: Style.duration(260); easing.type: Easing.OutCubic }
+                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.0; to: 1.05; duration: Style.duration(260); easing.type: Easing.OutCubic }
                                 }
                                 ParallelAnimation {
-                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 1; to: 0; duration: 340; easing.type: Easing.InOutSine }
-                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.05; to: 1.0; duration: 340; easing.type: Easing.InOutSine }
+                                    NumberAnimation { target: syncTogglePill; property: "pulseGlow"; from: 1; to: 0; duration: Style.duration(260); easing.type: Easing.OutCubic }
+                                    NumberAnimation { target: syncTogglePill; property: "scale"; from: 1.05; to: 1.0; duration: Style.duration(260); easing.type: Easing.OutCubic }
                                 }
                             }
 
                             Text {
                                 id: autoLogTxt
                                 anchors.centerIn: parent
+                                textFormat: Text.PlainText
                                 text: parent.on ? "Notion Sync: ON" : "Notion Sync: OFF"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
@@ -856,14 +1037,13 @@ Flickable {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (!notionTab.w) return
-                                    var wantEnabled = !notionTab.w.notionEnabled
+                                    const wantEnabled = !NotionSyncService.enabled
                                     notionTab.stopSyncPulse()
                                     tokenField.focus = false
                                     dbField.focus = false
                                     notionTab.commitCredentials()
-                                    notionTab.w.saveNotionConfig({ enabled: wantEnabled })
-                                    if (notionTab.w.notionEnabled) notionTab.w.syncNotionQueue()
+                                    NotionSyncService.saveConfig({ enabled: wantEnabled })
+                                    if (NotionSyncService.enabled) NotionSyncService.syncQueue(false)
                                 }
                             }
                         }
@@ -871,6 +1051,7 @@ Flickable {
                         Item { Layout.fillWidth: true }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: "Min:"
                             font.family: Style.font.family
                             font.pixelSize: Style.font.bodySmall
@@ -885,18 +1066,16 @@ Flickable {
                             surface: notionTab.surface
                             surfaceHover: notionTab.surfaceHover
                             hairline: notionTab.hairline
-                            displayText: (notionTab.w ? notionTab.w.notionMinMinutes : 10) + "m"
+                            displayText: NotionSyncService.minMinutes + "m"
                             onDecremented: {
-                                if (!notionTab.w) return
-                                var cur = notionTab.w.notionMinMinutes
-                                var next = cur > 10 ? cur - 5 : Math.max(1, cur - 1)
-                                notionTab.w.saveNotionConfig({ minMinutes: next })
+                                const cur = NotionSyncService.minMinutes
+                                const next = cur > 10 ? cur - 5 : Math.max(1, cur - 1)
+                                NotionSyncService.saveConfig({ minMinutes: next })
                             }
                             onIncremented: {
-                                if (!notionTab.w) return
-                                var cur = notionTab.w.notionMinMinutes
-                                var next = cur < 10 ? cur + 1 : Math.min(180, cur + 5)
-                                notionTab.w.saveNotionConfig({ minMinutes: next })
+                                const cur = NotionSyncService.minMinutes
+                                const next = cur < 10 ? cur + 1 : Math.min(180, cur + 5)
+                                NotionSyncService.saveConfig({ minMinutes: next })
                             }
                         }
                     }
@@ -907,6 +1086,7 @@ Flickable {
                         spacing: Style.space(4)
 
                         Text {
+                            textFormat: Text.PlainText
                             text: "Integration Token"
                             font.family: Style.font.family
                             font.pixelSize: Style.font.bodySmall
@@ -941,6 +1121,7 @@ Flickable {
 
                                 Text {
                                     anchors.centerIn: parent
+                                    textFormat: Text.PlainText
                                     text: notionTab.showToken ? "󰈉" : "󰈈"
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.body
@@ -971,6 +1152,7 @@ Flickable {
                         RowLayout {
                             width: parent.width
                             Text {
+                                textFormat: Text.PlainText
                                 text: "Page or Database Link / ID"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
@@ -980,6 +1162,7 @@ Flickable {
                             Text {
                                 visible: dbField.text.trim().length > 0
                                 readonly property bool validId: Notion.extractDatabaseId(dbField.text).length > 0
+                                textFormat: Text.PlainText
                                 text: validId ? "✓ Valid ID" : "Invalid link/ID"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.caption
@@ -1010,7 +1193,7 @@ Flickable {
                             Layout.fillWidth: true
                             Layout.preferredHeight: Style.space(30)
                             radius: Style.space(7)
-                            readonly property bool disabled: Boolean(notionTab.w && notionTab.w.notionBusy)
+                            readonly property bool disabled: NotionSyncService.busy
                             color: testBtnMouse.containsMouse && !disabled ? notionTab.surfaceHover : notionTab.surface
                             border.width: 1
                             border.color: notionTab.hairline
@@ -1018,6 +1201,7 @@ Flickable {
 
                             Text {
                                 anchors.centerIn: parent
+                                textFormat: Text.PlainText
                                 text: "Test Connection"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
@@ -1031,11 +1215,11 @@ Flickable {
                                 hoverEnabled: true
                                 cursorShape: parent.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
                                 onClicked: {
-                                    if (parent.disabled || !notionTab.w) return
+                                    if (parent.disabled) return
                                     tokenField.focus = false
                                     dbField.focus = false
                                     notionTab.commitCredentials()
-                                    notionTab.w.testNotionConnection()
+                                    NotionSyncService.testConnection()
                                 }
                             }
                         }
@@ -1044,7 +1228,7 @@ Flickable {
                             Layout.fillWidth: true
                             Layout.preferredHeight: Style.space(30)
                             radius: Style.space(7)
-                            readonly property bool disabled: Boolean(notionTab.w && notionTab.w.notionBusy)
+                            readonly property bool disabled: NotionSyncService.busy
                             color: setupBtnMouse.containsMouse && !disabled
                                 ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.28)
                                 : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
@@ -1054,6 +1238,7 @@ Flickable {
 
                             Text {
                                 anchors.centerIn: parent
+                                textFormat: Text.PlainText
                                 text: "Setup Database"
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
@@ -1067,11 +1252,11 @@ Flickable {
                                 hoverEnabled: true
                                 cursorShape: parent.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
                                 onClicked: {
-                                    if (parent.disabled || !notionTab.w) return
+                                    if (parent.disabled) return
                                     tokenField.focus = false
                                     dbField.focus = false
                                     notionTab.commitCredentials()
-                                    notionTab.w.setupNotionColumns()
+                                    NotionSyncService.setupColumns()
                                 }
                             }
 
@@ -1084,18 +1269,19 @@ Flickable {
 
                     // Live status message
                     Text {
-                        visible: Boolean(notionTab.w && notionTab.w.notionStatusMessage)
+                        visible: Boolean(NotionSyncService.statusMessage)
                         width: parent.width
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
-                        text: notionTab.w ? notionTab.w.notionStatusMessage : ""
+                        text: NotionSyncService.statusMessage || ""
                         font.family: Style.font.family
                         font.pixelSize: Style.font.bodySmall
-                        color: (notionTab.w && notionTab.w.notionStatusIsError) ? "#ef4444" : "#10b981"
+                        color: NotionSyncService.statusIsError ? "#ef4444" : "#10b981"
                     }
 
                     // Optional column name overrides (hidden by default)
                     Text {
+                        textFormat: Text.PlainText
                         text: notionTab.showColumnOverrides ? "▾ Hide column name overrides" : "▸ Customize column names"
                         font.family: Style.font.family
                         font.pixelSize: Style.font.bodySmall
@@ -1125,7 +1311,8 @@ Flickable {
                                 { key: "description", label: "Description" },
                                 { key: "confidence", label: "Confidence" },
                                 { key: "depth", label: "Depth" },
-                                { key: "date", label: "Date" }
+                                { key: "date", label: "Date" },
+                                { key: "syncId", label: "Sync ID" }
                             ]
 
                             Column {
@@ -1133,6 +1320,7 @@ Flickable {
                                 spacing: Style.space(2)
 
                                 Text {
+                                    textFormat: Text.PlainText
                                     text: modelData.label
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption * 0.85
@@ -1146,8 +1334,8 @@ Flickable {
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption * 0.95
                                     maximumLength: 100
-                                    text: (notionTab.w && notionTab.w.notionColumnNames && notionTab.w.notionColumnNames[modelData.key])
-                                        ? notionTab.w.notionColumnNames[modelData.key]
+                                    text: (NotionSyncService.columnNames && NotionSyncService.columnNames[modelData.key])
+                                        ? NotionSyncService.columnNames[modelData.key]
                                         : modelData.label
                                     onActiveFocusChanged: {
                                         notionTab.focusedColumnFields += activeFocus ? 1 : -1
@@ -1159,10 +1347,9 @@ Flickable {
                                         }
                                     }
                                     onEditingFinished: {
-                                        if (!notionTab.w) return
-                                        var updated = Object.assign({}, notionTab.w.notionColumnNames)
+                                        const updated = Object.assign({}, NotionSyncService.columnNames)
                                         updated[modelData.key] = text.trim() || modelData.label
-                                        notionTab.w.saveNotionConfig({ columnNames: updated })
+                                        NotionSyncService.saveConfig({ columnNames: updated })
                                     }
                                 }
                             }

@@ -78,7 +78,7 @@ Flickable {
                     }
 
                     Rectangle {
-                        height: Style.space(24)
+                        Layout.preferredHeight: Style.space(24)
                         implicitWidth: goalBadgeText.implicitWidth + Style.space(16)
                         radius: Style.space(6)
                         color: badgeMouse.containsMouse ? statsTab.surfaceHover : statsTab.surface
@@ -179,7 +179,7 @@ Flickable {
                             }
 
                             Rectangle {
-                                height: Style.space(24)
+                                Layout.preferredHeight: Style.space(24)
                                 implicitWidth: wkndChkRow.implicitWidth + Style.space(14)
                                 radius: Style.space(6)
                                 color: wkndChkMouse.containsMouse ? statsTab.surfaceHover : "transparent"
@@ -611,6 +611,7 @@ Flickable {
                                     width: parent.width
                                     horizontalAlignment: Text.AlignHCenter
                                     elide: Text.ElideRight
+                                    textFormat: Text.PlainText
                                     text: subjectStatsArea.hoveredItem
                                         ? subjectStatsArea.hoveredItem.hoursDec
                                         : statsTab.panel.tagStatsData.grandTotalHours
@@ -624,13 +625,17 @@ Flickable {
                                     width: parent.width
                                     horizontalAlignment: Text.AlignHCenter
                                     elide: Text.ElideRight
+                                    textFormat: Text.PlainText
                                     text: subjectStatsArea.hoveredItem
                                         ? subjectStatsArea.hoveredItem.tag
                                         : (statsTab.panel.tagStatsScope === "today" ? "Today" : (statsTab.panel.tagStatsScope === "week" ? "7 Days" : (statsTab.panel.tagStatsScope === "month" ? "30 Days" : "Total")))
                                     font.family: Style.font.family
                                     font.pixelSize: Style.font.caption
                                     font.bold: Boolean(subjectStatsArea.hoveredItem)
-                                    font.strikeout: Boolean(subjectStatsArea.hoveredItem && (statsTab.panel.listedTags, !statsTab.panel.isTagListed(subjectStatsArea.hoveredItem.tag)))
+                                    font.strikeout: {
+                                        const _deps = statsTab.panel.listedTags
+                                        return Boolean(subjectStatsArea.hoveredItem && _deps && !statsTab.panel.isTagListed(subjectStatsArea.hoveredItem.tag))
+                                    }
                                     color: subjectStatsArea.hoveredItem
                                         ? statsTab.panel.colorForTag(subjectStatsArea.hoveredItem.tag)
                                         : statsTab.dim
@@ -701,7 +706,10 @@ Flickable {
                                 readonly property color tagCol: statsTab.panel.colorForTag(modelData.tag)
                                 readonly property bool isActive: String(modelData.tag).toLowerCase() === String(statsTab.panel.activeTag).toLowerCase()
                                 readonly property bool isHov: statsTab.panel.hoveredSubjectTag === modelData.tag
-                                readonly property bool isListed: (statsTab.panel.listedTags, statsTab.panel.isTagListed(modelData.tag))
+                                readonly property bool isListed: {
+                                    const _deps = statsTab.panel.listedTags
+                                    return Boolean(_deps && statsTab.panel.isTagListed(modelData.tag))
+                                }
                                 width: tagList.width
                                 height: Style.space(28)
                                 radius: Style.space(6)
@@ -718,14 +726,15 @@ Flickable {
                                     spacing: Style.space(8)
 
                                     Rectangle {
-                                        width: Style.space(8)
-                                        height: width
-                                        radius: width / 2
+                                        Layout.preferredWidth: Style.space(8)
+                                        Layout.preferredHeight: Style.space(8)
+                                        radius: Style.space(4)
                                         color: tagCol
                                     }
                                     Text {
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
+                                        textFormat: Text.PlainText
                                         text: modelData.tag
                                         font.family: Style.font.family
                                         font.pixelSize: Style.font.bodySmall
@@ -835,8 +844,8 @@ Flickable {
 
                 Rectangle {
                     Layout.fillWidth: true
-                    height: Style.space(8)
-                    radius: height / 2
+                    Layout.preferredHeight: Style.space(8)
+                    radius: Style.space(4)
                     color: Qt.rgba(statsTab.fg.r, statsTab.fg.g, statsTab.fg.b, 0.06)
                     clip: true
 

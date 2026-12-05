@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -210,6 +209,7 @@ Rectangle {
 
             Text {
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: panel.activeColorTarget === "__new__"
                     ? "Color for new subject:"
                     : "Color for “" + panel.activeColorTarget + "”:"

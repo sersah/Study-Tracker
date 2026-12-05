@@ -1,0 +1,8 @@
+singleton NotionSyncService 1.0 NotionSyncService.qml
+BoundedTextField 1.0 BoundedTextField.qml
+ColorPicker 1.0 ColorPicker.qml
+NotionTab 1.0 NotionTab.qml
+Segmented 1.0 Segmented.qml
+StatsTab 1.0 StatsTab.qml
+TagMenu 1.0 TagMenu.qml
+ValueStepper 1.0 ValueStepper.qml

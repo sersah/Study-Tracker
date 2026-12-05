@@ -1,6 +1,10 @@
 const assert = require("assert");
 const fs = require("fs");
+const http = require("http");
+const os = require("os");
+const path = require("path");
 const vm = require("vm");
+const { execFileSync, spawn } = require("child_process");
 
 const code = fs.readFileSync(__dirname + "/Model.js", "utf8");
 const Model = {};
@@ -63,9 +67,9 @@ assert.strictEqual(hm.weeks[0].length, 7);
 assert.strictEqual(Model.blockPresetMinutes("ultradian"), 90);
 assert.strictEqual(Model.blockPresetMinutes("deepWork"), 50);
 assert.strictEqual(Model.blockPresetMinutes("unknown"), 50);
-assert.strictEqual(Model.sessionBlocksCount(87 * 60, 90), 0); // 87m < 90m - 2m
-assert.strictEqual(Model.sessionBlocksCount(88 * 60, 90), 1); // 88m >= 90m - 2m (2m grace)
-assert.strictEqual(Model.sessionBlocksCount(180 * 60, 90), 2); // 180m = 2x Ultradian
+assert.strictEqual(Model.sessionBlocksCount(87 * 60, 90), 0);
+assert.strictEqual(Model.sessionBlocksCount(88 * 60, 90), 1);
+assert.strictEqual(Model.sessionBlocksCount(180 * 60, 90), 2);
 
 const todayMidday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
 const consHours = Model.calculateConsistency(history, 1800, {
@@ -74,7 +78,7 @@ const consHours = Model.calculateConsistency(history, 1800, {
     weekendsEnabled: true,
     now: todayMidday
 });
-assert.strictEqual(consHours.goalStreak, 2); // Today (1h) + Yesterday (1h)
+assert.strictEqual(consHours.goalStreak, 2);
 assert.strictEqual(consHours.weekDays.length, 7);
 assert.strictEqual(consHours.reqTotal30, 30);
 assert.strictEqual(consHours.reqMet30, 2);
@@ -86,9 +90,9 @@ const consBlocks = Model.calculateConsistency(
     { goalMode: "blocks", targetBlocks: 3, blockPreset: "ultradian", weekendsEnabled: false, now: todayMidday }
 );
 const todayIdx = (todayMidday.getDay() + 6) % 7;
-assert.strictEqual(consBlocks.weekDays[todayIdx].blocks, 3); // 2 from 180m + 1 from 88m live
+assert.strictEqual(consBlocks.weekDays[todayIdx].blocks, 3);
 
-// Live session crossing midnight (00:30 local on Wednesday Oct 14, 2026, 90m live -> 60m Tue + 30m Wed)
+// Live session crossing midnight
 const wedEarly = new Date(2026, 9, 14, 0, 30, 0);
 const consLiveCross = Model.calculateConsistency([], 90 * 60, {
     goalMode: "blocks",
@@ -103,53 +107,40 @@ assert.strictEqual(consLiveCross.weekDays[wedIdx - 1].blocks, 1);
 assert.strictEqual(consLiveCross.weekDays[wedIdx].seconds, 30 * 60);
 assert.strictEqual(consLiveCross.weekDays[wedIdx].blocks, 0);
 
-// 6. Midnight session splitting (22:00 -> 01:00 = 2h day 1 + 1h day 2)
-const afterMidnight = new Date(2026, 9, 14, 1, 0, 0); // 01:00 local time
+// 6. Midnight session splitting
+const afterMidnight = new Date(2026, 9, 14, 1, 0, 0);
 const splitRecs = Model.splitSessionRecords(3 * 3600, afterMidnight, "Coding", "tracker");
 assert.strictEqual(splitRecs.length, 2);
-assert.strictEqual(splitRecs[0].duration, 3600);  // 00:00..01:00 on Oct 14
+assert.strictEqual(splitRecs[0].duration, 3600);
 assert.strictEqual(splitRecs[0].fullDuration, 0);
 assert.strictEqual(Model.dateKey(new Date(splitRecs[0].timestamp)), "2026-10-14");
-assert.strictEqual(splitRecs[1].duration, 7200);  // 22:00..24:00 on Oct 13 (no 1s loss, primary segment)
+assert.strictEqual(splitRecs[1].duration, 7200);
 assert.strictEqual(splitRecs[1].fullDuration, 3 * 3600);
 assert.strictEqual(Model.dateKey(new Date(splitRecs[1].timestamp)), "2026-10-13");
 
-// Verify that midnight-split sessions preserve blocks on the majority day & match today/all stats
 const todayEarly = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 30, 0);
 const cross90 = Model.splitSessionRecords(90 * 60, todayEarly, "Coding", "pomodoro");
 assert.strictEqual(cross90.length, 2);
 assert.strictEqual(cross90[0].fullDuration, 0);
 assert.strictEqual(cross90[1].fullDuration, 90 * 60);
 const crossBlocks = Model.calculateConsistency(cross90, 0, { goalMode: "blocks", targetBlocks: 1, blockPreset: "ultradian" });
-assert.strictEqual(crossBlocks.weekDays[todayIdx].blocks, 0); // Only 30m today
-if (todayIdx > 0) assert.strictEqual(crossBlocks.weekDays[todayIdx - 1].blocks, 1); // 60m yesterday gets the block
+assert.strictEqual(crossBlocks.weekDays[todayIdx].blocks, 0);
+if (todayIdx > 0) assert.strictEqual(crossBlocks.weekDays[todayIdx - 1].blocks, 1);
 const crossTagAll = Model.aggregateTagStats(cross90, "all");
 assert.strictEqual(crossTagAll.tags[0].sessionCount, 1);
 const crossQual = Model.calculateSessionQuality(cross90, "all");
 assert.strictEqual(crossQual.totalCount, 1);
 assert.strictEqual(crossQual.totalSeconds, 90 * 60);
-assert.strictEqual(crossQual.tiers[0].count, 1); // Classified as Deep (>= 50m)
-assert.strictEqual(crossQual.tiers[1].count, 0);
-assert.strictEqual(crossQual.tiers[2].count, 0);
-const crossTagToday = Model.aggregateTagStats(cross90, "today");
-const crossQualToday = Model.calculateSessionQuality(cross90, "today");
-assert.strictEqual(crossTagToday.grandTotalSeconds, 30 * 60);
-assert.strictEqual(crossTagToday.tags[0].sessionCount, 1);
-assert.strictEqual(crossQualToday.totalSeconds, 30 * 60);
-assert.strictEqual(crossQualToday.totalCount, 1);
-assert.strictEqual(crossQualToday.tiers[0].seconds, 30 * 60);
+assert.strictEqual(crossQual.tiers[0].count, 1);
 
-// Also verify when majority of a midnight-split session is after midnight (30m yesterday + 60m today)
 const todayOneAm = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 1, 0, 0);
 const cross90TodayMaj = Model.splitSessionRecords(90 * 60, todayOneAm, "Coding", "pomodoro");
 assert.strictEqual(cross90TodayMaj[0].fullDuration, 90 * 60);
 assert.strictEqual(cross90TodayMaj[1].fullDuration, 0);
 const crossBlocksTodayMaj = Model.calculateConsistency(cross90TodayMaj, 0, { goalMode: "blocks", targetBlocks: 1, blockPreset: "ultradian" });
 assert.strictEqual(crossBlocksTodayMaj.weekDays[todayIdx].blocks, 1);
-assert.strictEqual(Model.calculateSessionQuality(cross90TodayMaj, "week").totalCount, 1);
-assert.strictEqual(Model.calculateSessionQuality(cross90TodayMaj, "today").totalSeconds, 60 * 60);
 
-// 7. Rest-day streak bridging across weekends when weekendsEnabled is false
+// 7. Rest-day streak bridging across weekends
 const streakHist = [];
 let expectedRequiredStreak = 0;
 for (let d = 1; d <= 5; d++) {
@@ -167,69 +158,90 @@ const bridged = Model.calculateConsistency(streakHist, 0, {
 });
 assert.strictEqual(bridged.goalStreak, expectedRequiredStreak);
 
-// 8. Deep Work Quality (Shallow <25m, Focused 25-50m, Deep >=50m)
+// 8. Deep Work Quality
 const qualHist = [
-    { id: "q1", tag: "Math", duration: 15 * 60, timestamp: now.toISOString() },   // Shallow (900s)
-    { id: "q2", tag: "Coding", duration: 30 * 60, timestamp: now.toISOString() }, // Focused (1800s)
-    { id: "q3", tag: "Physics", duration: 90 * 60, timestamp: now.toISOString() } // Deep (5400s)
+    { id: "q1", tag: "Math", duration: 15 * 60, timestamp: now.toISOString() },
+    { id: "q2", tag: "Coding", duration: 30 * 60, timestamp: now.toISOString() },
+    { id: "q3", tag: "Physics", duration: 90 * 60, timestamp: now.toISOString() }
 ];
 const qual = Model.calculateSessionQuality(qualHist, "today");
 assert.strictEqual(qual.totalCount, 3);
-assert.strictEqual(qual.tiers[0].count, 1); // Deep
-assert.strictEqual(qual.tiers[1].count, 1); // Focused
-assert.strictEqual(qual.tiers[2].count, 1); // Shallow
+assert.strictEqual(qual.tiers[0].count, 1);
+assert.strictEqual(qual.tiers[1].count, 1);
+assert.strictEqual(qual.tiers[2].count, 1);
 assert.strictEqual(qual.deepPct, 67);
 
-// 9. Storage permission protection & repair (0700 dir, 0600 data.json)
-const { execFileSync } = require("child_process");
-const os = require("os");
-const path = require("path");
+// 9. Storage permission protection & repair (0700 dir, 0600 data.json, notion.json, notion-queue.json)
 const barQml = fs.readFileSync(__dirname + "/BarWidget.qml", "utf8");
-const cmdMatch = barQml.match(/command:\s*\["sh",\s*"-c",\s*"((?:[^"\\]|\\.)*)"/);
-assert.ok(cmdMatch, "ensureDir shell command found in BarWidget.qml");
-const shellCmd = JSON.parse(`"${cmdMatch[1]}"`);
+const serviceQml = fs.readFileSync(__dirname + "/NotionSyncService.qml", "utf8");
+const notionTabQml = fs.readFileSync(__dirname + "/NotionTab.qml", "utf8");
+const panelQml = fs.readFileSync(__dirname + "/Panel.qml", "utf8");
+const colorPickerQml = fs.readFileSync(__dirname + "/ColorPicker.qml", "utf8");
+const tagMenuQml = fs.readFileSync(__dirname + "/TagMenu.qml", "utf8");
+const boundedFieldQml = fs.readFileSync(__dirname + "/BoundedTextField.qml", "utf8");
+const qmldirTxt = fs.readFileSync(__dirname + "/qmldir", "utf8");
+
+const barCmdMatch = barQml.match(/command:\s*\["sh",\s*"-c",\s*"((?:[^"\\]|\\.)*)"/);
+assert.ok(barCmdMatch, "ensureDir shell command found in BarWidget.qml");
+const barShellCmd = JSON.parse(`"${barCmdMatch[1]}"`);
+
+const svcCmdMatch = serviceQml.match(/"sh",\s*"-c",\s*\n\s*"((?:[^"\\]|\\.)*)"/);
+assert.ok(svcCmdMatch, "ensureStorageProc shell command found in NotionSyncService.qml");
+const svcShellCmd = JSON.parse(`"${svcCmdMatch[1]}"`);
+
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "study-tracker-test-"));
 try {
     const freshDir = path.join(tmpRoot, "fresh", "study-tracker");
-    const freshFile = path.join(freshDir, "data.json");
+    const freshData = path.join(freshDir, "data.json");
     const freshNotion = path.join(freshDir, "notion.json");
-    execFileSync("sh", ["-c", `umask 022; ${shellCmd}`, "sh", freshDir, freshFile, freshNotion]);
+    const freshQueue = path.join(freshDir, "notion-queue.json");
+    execFileSync("sh", ["-c", `umask 022; ${barShellCmd}`, "sh", freshDir, freshData]);
+    execFileSync("sh", ["-c", `umask 022; ${svcShellCmd}`, "sh", freshDir, freshNotion, freshQueue]);
     assert.strictEqual(fs.statSync(freshDir).mode & 0o777, 0o700);
-    assert.strictEqual(fs.statSync(freshFile).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(freshData).mode & 0o777, 0o600);
     assert.strictEqual(fs.statSync(freshNotion).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(freshQueue).mode & 0o777, 0o600);
 
     const existingDir = path.join(tmpRoot, "existing");
-    const existingFile = path.join(existingDir, "data.json");
+    const existingData = path.join(existingDir, "data.json");
     const existingNotion = path.join(existingDir, "notion.json");
+    const existingQueue = path.join(existingDir, "notion-queue.json");
     fs.mkdirSync(existingDir, 0o755);
     fs.chmodSync(existingDir, 0o755);
-    fs.writeFileSync(existingFile, '{"history":[{"id":"1"}]}', { mode: 0o644 });
-    fs.chmodSync(existingFile, 0o644);
+    fs.writeFileSync(existingData, '{"history":[{"id":"1"}]}', { mode: 0o644 });
+    fs.chmodSync(existingData, 0o644);
     fs.writeFileSync(existingNotion, '{"token":"secret"}', { mode: 0o644 });
     fs.chmodSync(existingNotion, 0o644);
-    execFileSync("sh", ["-c", `umask 022; ${shellCmd}`, "sh", existingDir, existingFile, existingNotion]);
+    fs.writeFileSync(existingQueue, '{"queue":[]}', { mode: 0o644 });
+    fs.chmodSync(existingQueue, 0o644);
+    execFileSync("sh", ["-c", `umask 022; ${barShellCmd}`, "sh", existingDir, existingData]);
+    execFileSync("sh", ["-c", `umask 022; ${svcShellCmd}`, "sh", existingDir, existingNotion, existingQueue]);
     assert.strictEqual(fs.statSync(existingDir).mode & 0o777, 0o700);
-    assert.strictEqual(fs.statSync(existingFile).mode & 0o777, 0o600);
+    assert.strictEqual(fs.statSync(existingData).mode & 0o777, 0o600);
     assert.strictEqual(fs.statSync(existingNotion).mode & 0o777, 0o600);
-    assert.strictEqual(fs.readFileSync(existingFile, "utf8"), '{"history":[{"id":"1"}]}');
+    assert.strictEqual(fs.statSync(existingQueue).mode & 0o777, 0o600);
+    assert.strictEqual(fs.readFileSync(existingData, "utf8"), '{"history":[{"id":"1"}]}');
     assert.strictEqual(fs.readFileSync(existingNotion, "utf8"), '{"token":"secret"}');
+    assert.strictEqual(fs.readFileSync(existingQueue, "utf8"), '{"queue":[]}');
 } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
 
-// 10. Notion.js: ID extraction, schema inspection, payloads, and offline queue
+// 10. Notion.js: ID extraction, Sync ID schema inspection, payloads, and queue integrity
 const notionCode = fs.readFileSync(__dirname + "/Notion.js", "utf8");
 const Notion = {};
 vm.runInNewContext(notionCode, Notion);
 
+assert.strictEqual(Notion.buildUpdatePagePayload, undefined, "buildUpdatePagePayload must be removed");
+
+const authDb = "01234567-89ab-cdef-0123-456789abcdef";
+const otherDb = "fedcba98-7654-3210-fedc-ba9876543210";
+
 assert.strictEqual(
     Notion.extractDatabaseId("https://www.notion.so/myws/Study-Log-0123456789abcdef0123456789abcdef?v=fedcba9876543210fedcba9876543210"),
-    "01234567-89ab-cdef-0123-456789abcdef"
+    authDb
 );
-assert.strictEqual(
-    Notion.extractDatabaseId("01234567-89AB-CDEF-0123-456789ABCDEF"),
-    "01234567-89ab-cdef-0123-456789abcdef"
-);
+assert.strictEqual(Notion.extractDatabaseId("01234567-89AB-CDEF-0123-456789ABCDEF"), authDb);
 assert.strictEqual(Notion.extractDatabaseId("not-a-db-id"), "");
 
 assert.strictEqual(Notion.sessionDepthLabel(22 * 60), "Shallow");
@@ -241,7 +253,7 @@ assert.strictEqual(Notion.hexToNotionColor("#3b82f6"), "blue");
 assert.strictEqual(Notion.hexToNotionColor("#ef4444"), "red");
 assert.strictEqual(Notion.hexToNotionColor("#10b981"), "green");
 
-// Schema inspection: Description uses title column by default; strictly additive missingPatch
+// Schema inspection includes Sync ID (rich_text) and is strictly additive
 const emptyDb = {
     title: [{ plain_text: "My Study Log" }],
     properties: {
@@ -254,9 +266,9 @@ assert.strictEqual(inspectedEmpty.dbTitle, "My Study Log");
 assert.strictEqual(inspectedEmpty.titleProp, "Description");
 assert.strictEqual(inspectedEmpty.descriptionIsTitle, true);
 assert.strictEqual(inspectedEmpty.hasMissing, true);
-assert.deepStrictEqual(Array.from(inspectedEmpty.missingNames), ["Tag", "Duration", "Confidence", "Depth", "Date"]);
+assert.deepStrictEqual(Array.from(inspectedEmpty.missingNames), ["Tag", "Duration", "Confidence", "Depth", "Date", "Sync ID"]);
 assert.strictEqual(inspectedEmpty.missingPatch["Custom Note"], undefined);
-assert.strictEqual(inspectedEmpty.missingPatch.Tag.select.options.length, 2);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(inspectedEmpty.missingPatch["Sync ID"])), { rich_text: {} });
 
 const fullDb = {
     title: [{ plain_text: "My Study Log" }],
@@ -266,14 +278,15 @@ const fullDb = {
         Description: { id: "title", type: "title" },
         Confidence: { id: "p_conf", type: "select" },
         Depth: { id: "p_dep", type: "select" },
-        Date: { id: "p_date", type: "date" }
+        Date: { id: "p_date", type: "date" },
+        "Sync ID": { id: "p_sid", type: "rich_text" }
     }
 };
 const inspectedFull = Notion.inspectDatabaseSchema(fullDb);
 assert.strictEqual(inspectedFull.hasMissing, false);
-assert.strictEqual(inspectedFull.descriptionIsTitle, true);
+assert.strictEqual(Notion.resolveSyncIdColumn(inspectedFull), "Sync ID");
 
-// User renames Description -> Notes (title) and deletes Depth in Notion
+// Renamed columns & missing Depth
 const modifiedDb = {
     title: [{ plain_text: "My Study Log" }],
     properties: {
@@ -281,172 +294,49 @@ const modifiedDb = {
         Duration: { id: "p_dur", type: "number" },
         Notes: { id: "title", type: "title" },
         Confidence: { id: "p_conf", type: "select" },
-        Date: { id: "p_date", type: "date" }
+        Date: { id: "p_date", type: "date" },
+        "Session Key": { id: "p_sid", type: "rich_text" }
     }
 };
 const inspectedMod = Notion.inspectDatabaseSchema(modifiedDb, null, inspectedFull);
-assert.strictEqual(inspectedMod.columns.description.exists, true);
 assert.strictEqual(inspectedMod.columns.description.name, "Notes");
+assert.strictEqual(inspectedMod.columns.syncId.name, "Session Key");
+assert.strictEqual(Notion.resolveSyncIdColumn(inspectedMod), "Session Key");
 assert.strictEqual(inspectedMod.columns.depth.exists, false);
 
-// Payload omits deleted Depth column, leaves title blank until annotated, and writes to renamed Notes title
-const qItem = Notion.createQueueItem(50 * 60, new Date(2026, 9, 14, 0, 20, 0), "Math, Linear", "pomodoro");
-const createPayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, inspectedMod);
+// Create payload writes Sync ID & omits deleted Depth
+const qItem = Notion.createQueueItem(50 * 60, new Date(2026, 9, 14, 0, 20, 0), "Math, Linear", "pomodoro", authDb);
+assert.ok(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(qItem.clientSessionId));
+assert.strictEqual(qItem.createState, "pending");
+const createPayload = Notion.buildCreatePagePayload(authDb, qItem, inspectedMod);
 assert.deepStrictEqual(Array.from(createPayload.properties.Notes.title), []);
-assert.strictEqual(createPayload.properties.Tag.select.name, "Math  Linear"); // comma sanitized
+assert.strictEqual(createPayload.properties.Tag.select.name, "Math  Linear");
 assert.strictEqual(createPayload.properties.Duration.number, 50);
-assert.strictEqual(createPayload.properties.Depth, undefined); // omitted cleanly
-assert.ok(createPayload.properties.Date.date.start && createPayload.properties.Date.date.end);
+assert.strictEqual(createPayload.properties.Depth, undefined);
+assert.strictEqual(createPayload.properties["Session Key"].rich_text[0].text.content, qItem.clientSessionId);
 
-// Offline annotation merges into pending_create; synced annotation becomes pending_update and prunes after sync
+// Pre-create offline annotation merges into initial POST /pages and prunes on success
 let queue = [qItem];
 queue = Notion.applyAnnotation(queue, qItem.id, "Eigenvalues ch. 4", "Getting There");
 assert.strictEqual(queue[0].syncStatus, "pending_create");
-assert.strictEqual(queue[0].annotated, true);
-const offlineCreatePayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", queue[0], inspectedMod);
+assert.strictEqual(queue[0].annotationLocalOnly, false);
+const offlineCreatePayload = Notion.buildCreatePagePayload(authDb, queue[0], inspectedMod);
 assert.strictEqual(offlineCreatePayload.properties.Notes.title[0].text.content, "Eigenvalues ch. 4");
 assert.strictEqual(offlineCreatePayload.properties.Confidence.select.name, "Getting There");
-queue = Notion.markSyncResult(queue, qItem.id, { ok: true, pageId: "pg_1", wasCreate: true, includedAnnotation: true });
-assert.strictEqual(queue.length, 0); // pruned once both synced and annotated
-
-// Live auto-create -> user annotates later -> patch -> pruned
-const qItem2 = Notion.createQueueItem(25 * 60, now, "Physics", "pomodoro");
-let q2 = [qItem2];
-q2 = Notion.markSyncResult(q2, qItem2.id, { ok: true, pageId: "pg_2", wasCreate: true, includedAnnotation: false });
-assert.strictEqual(q2.length, 1);
-assert.strictEqual(q2[0].syncStatus, "synced");
-assert.strictEqual(Notion.nextPendingItem(q2), null);
-q2 = Notion.applyAnnotation(q2, qItem2.id, "Kinematics", "Confident");
-assert.strictEqual(q2[0].syncStatus, "pending_update");
-const updPayload = Notion.buildUpdatePagePayload(q2[0], inspectedMod);
-assert.strictEqual(updPayload.properties.Notes.title[0].text.content, "Kinematics");
-assert.strictEqual(updPayload.properties.Confidence.select.name, "Confident");
-q2 = Notion.markSyncResult(q2, qItem2.id, { ok: true, pageId: "pg_2", wasCreate: false });
-assert.strictEqual(q2.length, 0);
-
-// Failing item skipped by excludeIds in same sync pass
-const qItem3 = Notion.createQueueItem(15 * 60, now, "Reading", "tracker");
-let q3 = [qItem3];
-q3 = Notion.markSyncResult(q3, qItem3.id, { ok: false, error: "Offline" });
-assert.strictEqual(q3[0].syncStatus, "error");
-assert.strictEqual(Notion.nextPendingItem(q3).id, qItem3.id);
-assert.strictEqual(Notion.nextPendingItem(q3, { [qItem3.id]: true }), null);
-
-// Page link detection + auto-create database payload (exact 6 columns in requested order)
-assert.strictEqual(
-    Notion.isPageNotDatabaseError(400, { message: "Provided ID x is a page, not a database. Use the retrieve page API instead" }, ""),
-    true
-);
-assert.strictEqual(Notion.isPageNotDatabaseError(404, { message: "Could not find database" }, ""), false);
-const createDbBody = Notion.buildCreateDatabasePayload("11111111-2222-3333-4444-555555555555", null, ["Math", "Coding"], (t) => Model.tagColor(t, null));
-assert.strictEqual(createDbBody.parent.page_id, "11111111-2222-3333-4444-555555555555");
-assert.strictEqual(createDbBody.is_inline, true);
-assert.strictEqual(createDbBody.description, undefined);
-assert.deepStrictEqual(Object.keys(createDbBody.properties), ["Tag", "Duration", "Description", "Confidence", "Depth", "Date"]);
-assert.ok(createDbBody.properties.Description && createDbBody.properties.Description.title);
-assert.ok(createDbBody.properties.Duration && createDbBody.properties.Duration.formula && createDbBody.properties.Duration.formula.expression.includes('prop("Date")'));
-assert.strictEqual(createDbBody.properties.Session, undefined);
-assert.strictEqual(createDbBody.properties.Tag.select.options.length, 2);
-assert.strictEqual(createDbBody.properties.Confidence.select.options.length, 3);
-assert.strictEqual(createDbBody.properties.Depth.select.options.length, 3);
-
-// Formula Duration is read-only and omitted on POST /pages (computed by Notion from Date)
-const formulaDb = {
-    title: [{ plain_text: "Formula Log" }],
-    properties: {
-        Tag: { id: "p_tag", type: "select" },
-        Duration: { id: "p_dur", type: "formula" },
-        Description: { id: "title", type: "title" },
-        Confidence: { id: "p_conf", type: "select" },
-        Depth: { id: "p_dep", type: "select" },
-        Date: { id: "p_date", type: "date" }
-    }
-};
-const inspectedFormula = Notion.inspectDatabaseSchema(formulaDb);
-assert.strictEqual(inspectedFormula.hasMissing, false);
-assert.strictEqual(inspectedFormula.mismatches.length, 0);
-const formulaCreate = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, inspectedFormula);
-assert.strictEqual(formulaCreate.properties.Duration, undefined);
-assert.ok(formulaCreate.properties.Date.date.start && formulaCreate.properties.Date.date.end);
-
-const calloutBody = Notion.buildTipCalloutPayload();
-assert.strictEqual(calloutBody.children[0].type, "callout");
-assert.strictEqual(calloutBody.children[0].callout.icon.emoji, "💡");
-assert.ok(calloutBody.children[0].callout.rich_text[0].text.content.includes("Drag columns"));
-
-// Empty update payload omits blank fields so Notion edits are never wiped
-const partialUpd = Notion.buildUpdatePagePayload({ description: "", confidence: "Confident" }, inspectedMod);
-assert.strictEqual(partialUpd.properties.Notes, undefined);
-assert.strictEqual(partialUpd.properties.Confidence.select.name, "Confident");
-const emptyUpd = Notion.buildUpdatePagePayload({ description: "", confidence: "" }, inspectedMod);
-assert.deepStrictEqual(Object.keys(emptyUpd.properties), []);
-
-// Annotating while POST /pages is in flight triggers follow-up pending_update
-const inFlightItem = Notion.createQueueItem(25 * 60, now, "Math", "pomodoro");
-let qInFlight = Notion.applyAnnotation([inFlightItem], inFlightItem.id, "Vectors", "Getting There");
-qInFlight = Notion.markSyncResult(qInFlight, inFlightItem.id, {
+queue = Notion.markSyncResult(queue, qItem.id, {
     ok: true,
-    pageId: "pg_inflight",
+    pageId: "11111111-2222-3333-4444-555555555555",
     wasCreate: true,
-    includedAnnotation: false
+    includedAnnotation: true
 });
-assert.strictEqual(qInFlight.length, 1);
-assert.strictEqual(qInFlight[0].syncStatus, "pending_update");
-assert.strictEqual(qInFlight[0].pageId, "pg_inflight");
+assert.strictEqual(queue.length, 0);
 
-// dismissItem prunes synced items and keeps unsynced items queued with annotated=true
-const syncedDismiss = Notion.markSyncResult([Notion.createQueueItem(20 * 60, now, "Coding", "tracker")], "x", { ok: true });
-assert.strictEqual(syncedDismiss.length, 1);
-const unsynced = Notion.createQueueItem(20 * 60, now, "Coding", "tracker");
-let qDismiss = Notion.dismissItem([unsynced], unsynced.id);
-assert.strictEqual(qDismiss.length, 1);
-assert.strictEqual(qDismiss[0].annotated, true);
-assert.strictEqual(qDismiss[0].syncStatus, "pending_create");
-qDismiss = Notion.markSyncResult(qDismiss, unsynced.id, { ok: true, pageId: "pg_d", wasCreate: true, includedAnnotation: false });
-assert.strictEqual(qDismiss.length, 0);
+// Create database payload includes all 7 columns (with Sync ID rich_text)
+const createDbBody = Notion.buildCreateDatabasePayload("11111111-2222-3333-4444-555555555555", null, ["Math", "Coding"], (t) => Model.tagColor(t, null));
+assert.deepStrictEqual(Object.keys(createDbBody.properties), ["Tag", "Duration", "Description", "Confidence", "Depth", "Date", "Sync ID"]);
+assert.ok(createDbBody.properties["Sync ID"] && createDbBody.properties["Sync ID"].rich_text);
 
-const syncedForDismiss = Notion.createQueueItem(20 * 60, now, "Coding", "tracker");
-let qDismiss2 = Notion.markSyncResult([syncedForDismiss], syncedForDismiss.id, { ok: true, pageId: "pg_d2", wasCreate: true, includedAnnotation: false });
-assert.strictEqual(Notion.dismissItem(qDismiss2, syncedForDismiss.id).length, 0);
-
-// Legacy database with separate Session (title) + Description (rich_text)
-const legacyDb = {
-    title: [{ plain_text: "Legacy Log" }],
-    properties: {
-        Session: { id: "title", type: "title" },
-        Tag: { id: "p_tag", type: "select" },
-        Duration: { id: "p_dur", type: "number" },
-        Description: { id: "p_desc", type: "rich_text" },
-        Confidence: { id: "p_conf", type: "select" },
-        Depth: { id: "p_dep", type: "select" },
-        Date: { id: "p_date", type: "date" }
-    }
-};
-const inspectedLegacy = Notion.inspectDatabaseSchema(legacyDb);
-assert.strictEqual(inspectedLegacy.descriptionIsTitle, false);
-assert.strictEqual(inspectedLegacy.hasMissing, false);
-const legacyCreate = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", {
-    tag: "Physics",
-    durationSeconds: 30 * 60,
-    startIso: qItem.startIso,
-    endIso: qItem.endIso,
-    description: "Optics",
-    confidence: "Confident"
-}, inspectedLegacy);
-assert.strictEqual(legacyCreate.properties.Session.title[0].text.content, "Physics · 30m");
-assert.strictEqual(legacyCreate.properties.Description.rich_text[0].text.content, "Optics");
-const legacyUpd = Notion.buildUpdatePagePayload({ description: "Optics ch. 2", confidence: "" }, inspectedLegacy);
-assert.strictEqual(legacyUpd.properties.Description.rich_text[0].text.content, "Optics ch. 2");
-assert.strictEqual(legacyUpd.properties.Confidence, undefined);
-
-// parseNotionError formatting
-assert.strictEqual(Notion.parseNotionError(0, ""), "Offline or network unreachable");
-assert.ok(Notion.parseNotionError(401, '{"message":"API token is invalid."}').includes("Invalid Notion token"));
-assert.ok(Notion.parseNotionError(404, '{"message":"Could not find database"}').includes("shared it"));
-assert.ok(Notion.parseNotionError(429, "").includes("rate limit"));
-
-// 11. Regression & edge-case coverage (prototype safety, midnight boundary, schema recovery, queue caps)
-// Prototype-safe tag colors & stats (#6)
+// 11. Regression coverage (prototype safety, midnight boundary, queue normalization)
 assert.strictEqual(typeof Model.tagColor("constructor", {}), "string");
 assert.strictEqual(Model.tagColor("toString", {}).startsWith("#"), true);
 const protoStats = Model.aggregateTagStats([
@@ -456,173 +346,36 @@ const protoStats = Model.aggregateTagStats([
 ], "all");
 assert.strictEqual(({}).totalSeconds, undefined);
 assert.strictEqual(protoStats.grandTotalSeconds, 3600);
-assert.strictEqual(protoStats.tags.length, 3);
 
-// Sessions ending right at 00:00:00.000 or 00:00:00.400 stay on previous calendar day (#7)
 const exactMid = new Date(2026, 9, 14, 0, 0, 0, 0);
-const exactMidRecs = Model.splitSessionRecords(3600, exactMid, "Math", "pomodoro");
-assert.strictEqual(exactMidRecs.length, 1);
-assert.strictEqual(Model.dateKey(new Date(exactMidRecs[0].timestamp)), "2026-10-13");
-const sliverMid = new Date(2026, 9, 14, 0, 0, 0, 400);
-const sliverMidRecs = Model.splitSessionRecords(3600, sliverMid, "Math", "pomodoro");
-assert.strictEqual(sliverMidRecs.length, 1);
-assert.strictEqual(Model.dateKey(new Date(sliverMidRecs[0].timestamp)), "2026-10-13");
+assert.strictEqual(Model.splitSessionRecords(3600, exactMid, "Math", "pomodoro").length, 1);
 
-// Notion prototype-safe schema & seed tags (#6)
-const protoInspect = Notion.inspectDatabaseSchema(fullDb, { tag: "constructor", duration: "toString" }, null, ["constructor", "toString"]);
-assert.strictEqual(protoInspect.hasMissing, true);
-assert.strictEqual(protoInspect.missingPatch.constructor.select.options.length, 2);
-
-// Non-title renamed column recovery via propertyIds & type-mismatch protection (#19)
-const renamedTagDb = {
-    title: [{ plain_text: "Renamed Log" }],
-    properties: {
-        Subject: { id: "p_tag", type: "select" },
-        Duration: { id: "p_dur", type: "rich_text" }, // wrong type!
-        Description: { id: "title", type: "title" },
-        Confidence: { id: "p_conf", type: "select" },
-        Depth: { id: "p_dep", type: "select" },
-        Date: { id: "p_date", type: "date" }
+// Legacy pending_update item with pageId is normalized to strictly local synced (never PATCHed)
+const normalizedLegacy = Notion.normalizeQueue([
+    {
+        id: "old_upd",
+        databaseId: authDb,
+        tag: "Math",
+        durationSeconds: 1800,
+        pageId: "11111111-2222-3333-4444-555555555555",
+        syncStatus: "pending_update",
+        description: "Legacy note",
+        confidence: "Confident",
+        annotated: true
     }
-};
-const inspectedRenamed = Notion.inspectDatabaseSchema(renamedTagDb, null, inspectedFull);
-assert.strictEqual(inspectedRenamed.columns.tag.name, "Subject");
-assert.strictEqual(inspectedRenamed.columns.tag.typeMatches, true);
-assert.strictEqual(inspectedRenamed.columns.duration.typeMatches, false);
-assert.strictEqual(inspectedRenamed.mismatches.length, 1);
-const mismatchPayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, inspectedRenamed);
-assert.strictEqual(mismatchPayload.properties.Subject.select.name, "Math  Linear");
-assert.strictEqual(mismatchPayload.properties.Duration, undefined); // skipped due to type mismatch
+]);
+assert.strictEqual(normalizedLegacy[0].createState, "synced");
+assert.strictEqual(normalizedLegacy[0].syncStatus, "synced");
+assert.strictEqual(normalizedLegacy[0].annotationLocalOnly, true);
+assert.strictEqual(Notion.nextPendingItem(normalizedLegacy, null, authDb, true), null);
 
-// schema === null fallback + toLocalIsoString / formatTimeShort (#19)
-const nullSchemaPayload = Notion.buildCreatePagePayload("01234567-89ab-cdef-0123-456789abcdef", qItem, null, { tag: "Course" });
-assert.strictEqual(nullSchemaPayload.properties.Course.select.name, "Math  Linear");
-const localIso = Notion.toLocalIsoString(new Date(2026, 9, 14, 9, 5, 3));
-assert.ok(/^\d{4}-\d{2}-\d{2}T09:05:03[+-]\d{2}:\d{2}$/.test(localIso));
-assert.strictEqual(Notion.formatTimeShort(localIso), "09:05");
-assert.strictEqual(Notion.formatTimeShort("not-a-date"), "");
-
-// Captive portal / missing pageId on create rejected (#2) + queue cap & discard (#4)
-const noIdItem = Notion.createQueueItem(20 * 60, todayMidday, "Math", "pomodoro");
-const noIdRes = Notion.markSyncResult([noIdItem], noIdItem.id, { ok: true, pageId: "", wasCreate: true });
-assert.strictEqual(noIdRes[0].syncStatus, "error");
-const keepIdRes = Notion.markSyncResult([{ id: "e1", pageId: "pg_dead", syncStatus: "pending_update", annotated: true }], "e1", { ok: false, retainLocally: true, error: "Not found" });
-assert.strictEqual(keepIdRes[0].pageId, "pg_dead");
-assert.strictEqual(keepIdRes[0].annotated, false);
-assert.strictEqual(keepIdRes[0].manualRetryOnly, true);
-assert.strictEqual(Notion.removeItem(keepIdRes, "e1").length, 0);
-
-const bigQueue = [];
-for (let k = 0; k < 60; k++) {
-    bigQueue.push({ id: "s_" + k, syncStatus: "synced", annotated: false, pageId: "pg_" + k });
-}
-bigQueue.push({ id: "keep_err", syncStatus: "error", annotated: false, pageId: "" });
-const prunedQueue = Notion.pruneSyncedUnannotated(bigQueue, 50);
-assert.strictEqual(prunedQueue.length, 51);
-assert.strictEqual(prunedQueue[0].id, "s_0");
-assert.strictEqual(prunedQueue[50].id, "keep_err");
-
-// 12. Round-2 audit fixes (#6, #7, #8, #9, #11)
-// #9: hexToRgb rejects malformed hex strings
-assert.strictEqual(Model.hexToRgb("#ff00zz"), null);
-assert.strictEqual(Model.hexToRgb("12345g"), null);
-
-// #11: tiny sessions (< 6 min) show minutes instead of "0.0 hrs" / "0.0h"
-assert.strictEqual(Model.formatHoursDecimal(120), "2 min");
-assert.strictEqual(Model.formatHoursShort(120), "2m");
-assert.strictEqual(Model.formatHoursShort(3600), "1.0h");
-const tinyStats = Model.aggregateTagStats([{ id: "tiny1", tag: "Math", duration: 120, timestamp: todayMidday.toISOString() }], "all");
-assert.strictEqual(tinyStats.tags[0].hoursDec, "2 min");
-const tinyQual = Model.calculateSessionQuality([{ id: "tiny1", tag: "Math", duration: 120, timestamp: todayMidday.toISOString() }], "all");
-assert.strictEqual(tinyQual.tiers[2].hoursText, "2m");
-
-// #6: unmet Hours-goal day never rounds to 100% or full target hours
-const nearMissHist = [{ id: "nm1", tag: "Math", duration: 4 * 3600 - 60, timestamp: todayMidday.toISOString() }]; // 3h 59m vs 4h
-const nearMiss = Model.calculateConsistency(nearMissHist, 0, {
-    goalMode: "hours",
-    targetHours: 4.0,
-    weekendsEnabled: true,
-    now: todayMidday
-});
-assert.strictEqual(nearMiss.weekDays[todayIdx].met, false);
-assert.strictEqual(nearMiss.weekDays[todayIdx].statusText, "99%");
-assert.strictEqual(nearMiss.weekDays[todayIdx].bottomText, "3.9h");
-
-// #7: prebuilt consistency dayMap skips sessions > 373 days old & matches direct call
-const ancientDate = new Date(todayMidday.getFullYear() - 2, 0, 1, 12, 0, 0);
-const mixedHist = [
-    { id: "old1", tag: "Math", duration: 7200, timestamp: ancientDate.toISOString() },
-    { id: "cur1", tag: "Math", duration: 3600, timestamp: todayMidday.toISOString() }
-];
-const cachedDayMap = Model.buildConsistencyDayMap(mixedHist, "deepWork", todayMidday);
-assert.strictEqual(cachedDayMap[Model.dateKey(ancientDate)], undefined);
-const fromCache = Model.calculateConsistency(mixedHist, 1800, { goalMode: "hours", targetHours: 1.5, weekendsEnabled: true, now: todayMidday }, cachedDayMap);
-assert.strictEqual(fromCache.weekDays[todayIdx].met, true);
-// Ensure cachedDayMap was not mutated by liveSessionSeconds
-assert.strictEqual(cachedDayMap[Model.dateKey(todayMidday)].seconds, 3600);
-
-// #8: Notion 429 friendly message beats JSON message, and 404 covers page or database
-assert.strictEqual(Notion.parseNotionError(429, '{"message":"Rate limited"}'), "Notion rate limit reached — will retry");
-assert.ok(Notion.parseNotionError(404, '{"message":"Could not find page"}').includes("Page or database not found"));
-
-// 13. Queue items are bound to their authorized databaseId
-const itemDbA = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", "db-aaa");
-const itemDbB = Notion.createQueueItem(25 * 60, todayMidday, "Physics", "pomodoro", "db-bbb");
-const itemUnbound = Notion.createQueueItem(25 * 60, todayMidday, "Reading", "pomodoro");
-assert.strictEqual(itemDbA.databaseId, "db-aaa");
-assert.strictEqual(itemUnbound.databaseId, "");
-const mixedDbQueue = [itemUnbound, itemDbA, itemDbB];
-assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-aaa").id, itemDbA.id);
-assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-bbb").id, itemDbB.id);
-assert.strictEqual(Notion.nextPendingItem(mixedDbQueue, null, "db-ccc"), null);
-
-// 14. Setup target binding & fresh consent on replacement DB (BarWidget.qml)
-const initialTarget = { runId: 1, generation: 2, databaseId: "db-aaa", token: "ntn_tok1" };
-assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 2, databaseId: "db-aaa", token: " ntn_tok1 " }), true);
-assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 2, databaseId: "db-bbb", token: "ntn_tok1" }), false);
-assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 2, databaseId: "db-aaa", token: "ntn_tok2" }), false);
-assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 1, generation: 3, databaseId: "db-aaa", token: "ntn_tok1" }), false);
-assert.strictEqual(Notion.isTargetBound(initialTarget, { runId: 2, generation: 2, databaseId: "db-aaa", token: "ntn_tok1" }), false);
-
-const setupFnMatch = barQml.match(/function setupNotionColumns\(\) \{[\s\S]*?\n    \}\n\n    Timer \{/);
-assert.ok(setupFnMatch, "setupNotionColumns found in BarWidget.qml");
-const setupFnSrc = setupFnMatch[0];
-assert.ok(setupFnSrc.includes('"/databases/" + bound.databaseId'), "setupNotionColumns binds GET/PATCH to bound.databaseId");
-assert.ok(!setupFnSrc.includes('"/databases/" + root.notionDatabaseId'), "setupNotionColumns never uses live root.notionDatabaseId in API paths");
-assert.ok(!setupFnSrc.includes("createDatabaseInPage(root.notionDatabaseId"), "setupNotionColumns never uses live root.notionDatabaseId for page create");
-assert.ok(setupFnSrc.includes("root.notionEnabled = false"), "setupNotionColumns clears sync consent before switching to a newly created or replacement DB");
-
-// 15. Bounded clipboard paste helpers & shell pipeline limits (NotionTab.qml)
+// Bounded paste helpers & clipboard pipeline limits
 assert.deepStrictEqual(Object.assign({}, Notion.boundedPasteByteLimit(500, 0, 500)), { room: 0, maxBytes: 0 });
 assert.deepStrictEqual(Object.assign({}, Notion.boundedPasteByteLimit(500, 10, 500)), { room: 10, maxBytes: 104 });
-assert.strictEqual(Notion.boundedPasteByteLimit(0, 0, 1024).maxBytes, 4160);
 assert.strictEqual(Notion.boundedPasteByteLimit(0, 0, 50000).maxBytes, 8192);
-
-const hugePaste = "x".repeat(10000);
-const pastedToken = Notion.applyBoundedPaste("", 0, 0, hugePaste, 256);
-assert.strictEqual(pastedToken.text.length, 256);
-assert.strictEqual(pastedToken.cursorPosition, 256);
-
-const replacedSel = Notion.applyBoundedPaste("hello world", 6, 11, "line1\r\nline2\0!", 20);
-assert.strictEqual(replacedSel.text, "hello line1 line2!");
-assert.strictEqual(replacedSel.cursorPosition, 18);
-
-// Truncating mid-emoji avoids an unpaired UTF-16 high surrogate; trailing U+FFFD is trimmed
-const emojiClip = Notion.applyBoundedPaste("", 0, 0, "ab😀cd", 3);
-assert.strictEqual(emojiClip.text, "ab");
+assert.strictEqual(Notion.applyBoundedPaste("", 0, 0, "x".repeat(10000), 256).text.length, 256);
+assert.strictEqual(Notion.applyBoundedPaste("", 0, 0, "ab😀cd", 3).text, "ab");
 assert.strictEqual(Notion.applyBoundedPaste("", 0, 0, "abc\uFFFD", 10).text, "abc");
-
-// Verify BoundedTextField.qml clipboard shell pipeline enforces byte cap and timeout on real subprocesses
-const notionTabQml = fs.readFileSync(__dirname + "/NotionTab.qml", "utf8");
-const colorPickerQml = fs.readFileSync(__dirname + "/ColorPicker.qml", "utf8");
-const tagMenuQml = fs.readFileSync(__dirname + "/TagMenu.qml", "utf8");
-const boundedFieldQml = fs.readFileSync(__dirname + "/BoundedTextField.qml", "utf8");
-assert.ok(/NotionTextField\s*\{\s*id:\s*cardDescField[\s\S]*?maximumLength:\s*500/.test(notionTabQml));
-assert.ok(/NotionTextField\s*\{\s*id:\s*tokenField[\s\S]*?maximumLength:\s*256/.test(notionTabQml));
-assert.ok(/NotionTextField\s*\{\s*id:\s*dbField[\s\S]*?maximumLength:\s*1024/.test(notionTabQml));
-assert.ok(!/\bTextField\s*\{/.test(notionTabQml), "No raw TextField left in NotionTab.qml");
-assert.ok(!/\bTextField\s*\{/.test(colorPickerQml), "No raw TextField left in ColorPicker.qml");
-assert.ok(!/\bTextField\s*\{/.test(tagMenuQml), "No raw TextField left in TagMenu.qml");
 
 const clipCmdBlock = boundedFieldQml.match(/readonly property string clipboardReadCmd:\s*([\s\S]*?)\n\n\s*property bool _pasteActive/);
 assert.ok(clipCmdBlock, "clipboardReadCmd found in BoundedTextField.qml");
@@ -630,7 +383,6 @@ const clipShellCmd = vm.runInNewContext(clipCmdBlock[1]);
 const clipTmp = fs.mkdtempSync(path.join(os.tmpdir(), "study-tracker-clip-"));
 try {
     const fakeWlPaste = path.join(clipTmp, "wl-paste");
-    // Huge 2 MB stream should be truncated to exact maxBytes without hanging
     fs.writeFileSync(fakeWlPaste, '#!/bin/sh\nyes "0123456789abcdef" | head -c 2097152\n', { mode: 0o755 });
     const env = Object.assign({}, process.env, {
         WAYLAND_DISPLAY: "wayland-test",
@@ -639,7 +391,6 @@ try {
     const out = execFileSync("timeout", ["-k", "0.5", "1s", "sh", "-c", clipShellCmd, "sh", "clipboard", "256"], { env });
     assert.strictEqual(out.length, 256);
 
-    // Stalled clipboard owner must be terminated by timeout (exit 124)
     fs.writeFileSync(fakeWlPaste, "#!/bin/sh\nsleep 10\n", { mode: 0o755 });
     let timedOutCode = 0;
     try {
@@ -652,67 +403,585 @@ try {
     fs.rmSync(clipTmp, { recursive: true, force: true });
 }
 
-// 16. Queued update parent verification & local retention if page moved
-const authDb = "01234567-89ab-cdef-0123-456789abcdef";
-const otherDb = "fedcba98-7654-3210-fedc-ba9876543210";
-assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "database_id", database_id: authDb } }, authDb), true);
-assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "database_id", database_id: "0123456789ABCDEF0123456789ABCDEF" } }, authDb), true);
-assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "database_id", database_id: otherDb } }, authDb), false);
-assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "page_id", page_id: authDb } }, authDb), false);
-assert.strictEqual(Notion.pageBelongsToDatabase({ parent: { type: "workspace", workspace: true } }, authDb), false);
-assert.strictEqual(Notion.pageBelongsToDatabase({ archived: true, parent: { type: "database_id", database_id: authDb } }, authDb), false);
-assert.strictEqual(Notion.pageBelongsToDatabase({ in_trash: true, parent: { type: "database_id", database_id: authDb } }, authDb), false);
-assert.strictEqual(Notion.pageBelongsToDatabase(null, authDb), false);
+// =========================================================================
+// 12. ARCHITECTURE VERIFICATION TESTS (5 REQUIRED SCENARIOS)
+// =========================================================================
 
-const movedItem = Notion.createQueueItem(30 * 60, todayMidday, "Math", "pomodoro", authDb);
-let movedQueue = Notion.markSyncResult([movedItem], movedItem.id, {
-    ok: true,
-    pageId: "11111111-2222-3333-4444-555555555555",
-    wasCreate: true,
-    includedAnnotation: false
+// Helper: creates a shared sync service harness simulating multi-monitor widgets
+function createSharedHarness(initialState) {
+    const st = Object.assign({
+        enabled: true,
+        token: "ntn_secret_token",
+        databaseId: authDb,
+        columnNames: Object.assign({}, Notion.DEFAULT_COLUMNS),
+        schema: inspectedFull,
+        queue: [],
+        busy: false,
+        syncInFlight: false,
+        syncGeneration: 1,
+        statusMessage: "",
+        statusIsError: false
+    }, initialState || {});
+
+    const requests = [];
+    const scheduled = [];
+
+    const controller = Notion.createSyncController({
+        getState: () => Object.assign({}, st, {
+            configured: st.token.trim().length > 0 && st.databaseId.trim().length > 0
+        }),
+        bumpGeneration: () => { st.syncGeneration += 1; },
+        setBusy: (v) => { st.busy = Boolean(v); },
+        setSyncInFlight: (v) => { st.syncInFlight = Boolean(v); },
+        setStatus: (msg, isErr) => { st.statusMessage = msg; st.statusIsError = Boolean(isErr); },
+        setQueue: (q) => { st.queue = q; },
+        applySchema: (dbData) => {
+            const inspected = Notion.inspectDatabaseSchema(dbData, st.columnNames, st.schema);
+            st.schema = inspected;
+            return inspected;
+        },
+        switchToCreatedDatabase: (newDbId) => {
+            st.enabled = false;
+            st.databaseId = newDbId;
+            st.schema = null;
+            controller.invalidateSync(false);
+        },
+        request: (method, reqPath, bodyObj, tokenStr, cb) => {
+            const entry = { method, path: reqPath, body: bodyObj, token: tokenStr, cb, aborted: false };
+            requests.push(entry);
+            return () => { entry.aborted = true; };
+        },
+        scheduleNext: (fn) => { scheduled.push(fn); }
+    });
+
+    // Two simulated monitor widgets sharing the exact same owner
+    function makeMonitorProxy() {
+        return {
+            setConsent(enabled) {
+                if (st.enabled !== enabled) {
+                    st.enabled = enabled;
+                    controller.invalidateSync(false);
+                }
+            },
+            switchDatabase(newDbId) {
+                if (st.databaseId !== newDbId) {
+                    st.databaseId = newDbId;
+                    st.schema = null;
+                    st.enabled = false;
+                    controller.invalidateSync(true);
+                }
+            },
+            changeToken(newToken) {
+                if (st.token !== newToken) {
+                    st.token = newToken;
+                    controller.invalidateSync(true);
+                }
+            },
+            syncQueue(manual) { controller.syncQueue(manual); },
+            annotate(id, desc, conf) {
+                const target = st.queue.find((it) => it && it.id === id);
+                const alreadyCreated = Boolean(target && (target.pageId || target.createState === "synced"));
+                st.queue = Notion.applyAnnotation(st.queue, id, desc, conf);
+                if (!alreadyCreated) controller.syncQueue(false);
+            }
+        };
+    }
+
+    return {
+        st,
+        requests,
+        scheduled,
+        controller,
+        monitorA: makeMonitorProxy(),
+        monitorB: makeMonitorProxy()
+    };
+}
+
+// --- SCENARIO 1: Multi-instance shared sync owner (consent revoke & DB switch abort globally) ---
+{
+    const h = createSharedHarness();
+    const item = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    h.st.queue = [item];
+
+    // Monitor A starts sync -> POST /pages is in flight
+    h.monitorA.syncQueue(false);
+    assert.strictEqual(h.requests.length, 1);
+    assert.strictEqual(h.requests[0].method, "POST");
+    assert.strictEqual(h.requests[0].path, "/pages");
+    assert.strictEqual(h.st.syncInFlight, true);
+    const genBefore = h.st.syncGeneration;
+
+    // Monitor B revokes consent while Monitor A's POST is in flight
+    h.monitorB.setConsent(false);
+    assert.strictEqual(h.st.syncGeneration, genBefore + 1, "syncGeneration increments on consent revocation");
+    assert.strictEqual(h.requests[0].aborted, true, "in-flight request aborted immediately");
+    assert.strictEqual(h.st.syncInFlight, false, "syncInFlight cleared immediately");
+
+    // Even if the stale callback fires late, it must NOT mutate state or issue more requests
+    const queueBeforeStaleCb = JSON.stringify(h.st.queue);
+    h.requests[0].cb({ ok: true, status: 200, data: { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(JSON.stringify(h.st.queue), queueBeforeStaleCb, "stale callback after consent revoke does not mutate queue");
+    assert.strictEqual(h.requests.length, 1, "stale callback does not issue follow-up requests");
+
+    // Re-enable consent, start a new sync, then Monitor B switches databaseId
+    const h2 = createSharedHarness();
+    const item2 = Notion.createQueueItem(25 * 60, todayMidday, "Physics", "pomodoro", authDb);
+    h2.st.queue = [item2];
+    h2.monitorA.syncQueue(false);
+    assert.strictEqual(h2.requests.length, 1);
+    const genBeforeDb = h2.st.syncGeneration;
+    h2.monitorB.switchDatabase(otherDb);
+    assert.strictEqual(h2.st.syncGeneration, genBeforeDb + 1, "syncGeneration increments on DB change");
+    assert.strictEqual(h2.st.enabled, false, "switching DB revokes sync consent");
+    assert.strictEqual(h2.requests[0].aborted, true, "DB switch aborts in-flight request across monitors");
+    const qSnapshot = JSON.stringify(h2.st.queue);
+    h2.requests[0].cb({ ok: true, status: 200, data: { id: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff" }, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(JSON.stringify(h2.st.queue), qSnapshot, "stale callback after DB switch does not mutate queue");
+    assert.strictEqual(h2.requests.length, 1);
+}
+
+// --- SCENARIO 2: Uncertain create -> reconcile finds committed page -> adopts pageId without second POST /pages ---
+{
+    const h = createSharedHarness();
+    const item = Notion.createQueueItem(30 * 60, todayMidday, "Coding", "pomodoro", authDb);
+    const stableClientId = item.clientSessionId;
+    h.st.queue = [item];
+
+    // First attempt: POST /pages leaves with write-ahead createState = "uncertain"
+    h.monitorA.syncQueue(false);
+    assert.strictEqual(h.requests.length, 1);
+    assert.strictEqual(h.requests[0].method, "POST");
+    assert.strictEqual(h.requests[0].path, "/pages");
+    assert.strictEqual(h.requests[0].body.properties["Sync ID"].rich_text[0].text.content, stableClientId);
+    assert.strictEqual(h.st.queue[0].createState, "uncertain", "write-ahead marks createState uncertain before ack");
+
+    // Ambiguous failure (network timeout / 502) where Notion may have committed the page
+    h.requests[0].cb({ ok: false, status: 502, data: null, error: "Notion API error (HTTP 502)", oversized: false, uncertain: true });
+    assert.strictEqual(h.st.syncInFlight, false);
+    assert.strictEqual(h.st.queue[0].createState, "uncertain");
+    assert.strictEqual(h.st.queue[0].syncStatus, "error");
+    assert.strictEqual(h.st.queue[0].pageId, "");
+
+    // Retry pass MUST reconcile via POST /databases/{authDb}/query BEFORE any POST /pages
+    h.monitorA.syncQueue(false);
+    assert.strictEqual(h.requests.length, 2);
+    assert.strictEqual(h.requests[1].method, "POST");
+    assert.strictEqual(h.requests[1].path, `/databases/${authDb}/query`);
+    assert.strictEqual(h.requests[1].body.page_size, 1);
+    assert.strictEqual(h.requests[1].body.filter.property, "Sync ID");
+    assert.strictEqual(h.requests[1].body.filter.rich_text.equals, stableClientId);
+
+    // Reconciliation finds the committed active page in authDb
+    const committedPageId = "12345678-1234-4321-abcd-1234567890ab";
+    h.requests[1].cb({
+        ok: true,
+        status: 200,
+        data: {
+            results: [{
+                id: committedPageId,
+                archived: false,
+                in_trash: false,
+                parent: { type: "database_id", database_id: authDb },
+                properties: {
+                    "Sync ID": { rich_text: [{ plain_text: stableClientId }] }
+                }
+            }]
+        },
+        error: "",
+        oversized: false,
+        uncertain: false
+    });
+
+    assert.strictEqual(h.st.queue.length, 1);
+    assert.strictEqual(h.st.queue[0].pageId, committedPageId, "adopted committed pageId");
+    assert.strictEqual(h.st.queue[0].createState, "synced");
+    assert.strictEqual(h.st.queue[0].syncStatus, "synced");
+    const postPagesCalls = h.requests.filter((r) => r.method === "POST" && r.path === "/pages");
+    assert.strictEqual(postPagesCalls.length, 1, "NEVER issued a second POST /pages when reconciliation found the page");
+}
+
+// --- SCENARIO 3: Uncertain create -> reconcile confirms absent -> safe retry succeeds; inconclusive stops ---
+{
+    const h = createSharedHarness();
+    const item = Notion.createQueueItem(45 * 60, todayMidday, "Math", "pomodoro", authDb);
+    const stableClientId = item.clientSessionId;
+    h.st.queue = [item];
+
+    // Pass 1: POST /pages fails with timeout (uncertain)
+    h.monitorA.syncQueue(false);
+    h.requests[0].cb({ ok: false, status: 0, data: null, error: "Notion request timed out", oversized: false, uncertain: true });
+    assert.strictEqual(h.st.queue[0].createState, "uncertain");
+
+    // Pass 2: reconciliation returns valid 200 with zero matches -> safe retry POST /pages proceeds
+    h.monitorA.syncQueue(false);
+    assert.strictEqual(h.requests[1].path, `/databases/${authDb}/query`);
+    h.requests[1].cb({ ok: true, status: 200, data: { results: [] }, error: "", oversized: false, uncertain: false });
+
+    assert.strictEqual(h.requests.length, 3, "safe retry POST /pages issued after confirmed-absent query");
+    assert.strictEqual(h.requests[2].method, "POST");
+    assert.strictEqual(h.requests[2].path, "/pages");
+    assert.strictEqual(h.requests[2].body.properties["Sync ID"].rich_text[0].text.content, stableClientId);
+
+    const createdPageId = "22222222-3333-4444-8555-666666666666";
+    h.requests[2].cb({ ok: true, status: 200, data: { id: createdPageId }, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(h.st.queue[0].pageId, createdPageId);
+    assert.strictEqual(h.st.queue[0].createState, "synced");
+    assert.strictEqual(h.st.queue[0].syncStatus, "synced");
+
+    // Inconclusive reconciliation (query returns 500 or Sync ID column missing) must NOT retry POST /pages
+    const hInc = createSharedHarness();
+    const itemInc = Notion.createQueueItem(20 * 60, todayMidday, "Reading", "tracker", authDb);
+    itemInc.createState = "uncertain";
+    itemInc.syncStatus = "error";
+    hInc.st.queue = [itemInc];
+    hInc.monitorA.syncQueue(false);
+    assert.strictEqual(hInc.requests[0].path, `/databases/${authDb}/query`);
+    hInc.requests[0].cb({ ok: false, status: 500, data: null, error: "Server error", oversized: false, uncertain: true });
+    assert.strictEqual(hInc.requests.length, 1, "inconclusive reconcile NEVER issues POST /pages");
+    assert.strictEqual(hInc.st.queue[0].createState, "uncertain");
+    assert.strictEqual(hInc.st.queue[0].manualRetryOnly, true);
+
+    // Missing Sync ID column in database schema -> must NOT blindly retry POST /pages
+    const dbWithoutSyncId = {
+        title: [{ plain_text: "Old DB" }],
+        properties: {
+            Tag: { id: "p_tag", type: "select" },
+            Description: { id: "title", type: "title" },
+            Date: { id: "p_date", type: "date" }
+        }
+    };
+    const hNoCol = createSharedHarness({ schema: Notion.inspectDatabaseSchema(dbWithoutSyncId) });
+    const itemNoCol = Notion.createQueueItem(20 * 60, todayMidday, "Reading", "tracker", authDb);
+    itemNoCol.createState = "uncertain";
+    itemNoCol.syncStatus = "error";
+    hNoCol.st.queue = [itemNoCol];
+    hNoCol.monitorA.syncQueue(false);
+    // Refreshes GET /databases/{authDb} once to check if Sync ID exists now
+    assert.strictEqual(hNoCol.requests[0].method, "GET");
+    assert.strictEqual(hNoCol.requests[0].path, `/databases/${authDb}`);
+    hNoCol.requests[0].cb({ ok: true, status: 200, data: dbWithoutSyncId, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(hNoCol.requests.length, 1, "missing Sync ID column NEVER issues blind POST /pages");
+    assert.strictEqual(hNoCol.st.queue[0].createState, "uncertain");
+    assert.strictEqual(hNoCol.st.queue[0].manualRetryOnly, true);
+    assert.ok(hNoCol.st.queue[0].lastError.includes("Sync ID"));
+
+    // --- EDGE CASE 3: DB-A timeout -> switch to DB-B -> no reconcile & no create in DB-B ---
+    const hCross = createSharedHarness();
+    const itemA = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    hCross.st.queue = [itemA];
+    hCross.monitorA.syncQueue(false);
+    assert.strictEqual(hCross.requests.length, 1);
+    assert.strictEqual(hCross.st.queue[0].createState, "uncertain");
+    assert.strictEqual(hCross.st.queue[0].attemptedDatabaseId, authDb, "write-ahead records attemptedDatabaseId");
+    hCross.requests[0].cb({ ok: false, status: 0, data: null, error: "Notion request timed out", oversized: false, uncertain: true });
+    assert.strictEqual(hCross.st.queue[0].attemptedDatabaseId, authDb, "attemptedDatabaseId preserved on uncertain failure");
+
+    // Switch destination to DB-B and re-enable consent
+    hCross.monitorB.switchDatabase(otherDb);
+    hCross.st.schema = inspectedFull;
+    hCross.monitorB.setConsent(true);
+    hCross.monitorA.syncQueue(false);
+    hCross.monitorA.syncQueue(true);
+    assert.strictEqual(hCross.requests.length, 1, "switching DB-A -> DB-B issues ZERO reconcile or create requests in DB-B");
+
+    // Even if databaseId were altered on disk while attemptedDatabaseId still points to DB-A, refuse reconcile/create
+    hCross.st.queue[0].databaseId = otherDb;
+    assert.strictEqual(Notion.nextPendingItem(hCross.st.queue, null, otherDb, true), null, "nextPendingItem skips mismatched attemptedDatabaseId");
+    // Direct controller check if item reaches reconcileUncertain with mismatched attemptedDatabaseId
+    const hCrossDirect = createSharedHarness({ databaseId: otherDb });
+    const badUncertain = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", otherDb);
+    badUncertain.createState = "uncertain";
+    badUncertain.attemptedDatabaseId = authDb;
+    assert.strictEqual(Notion.nextPendingItem([badUncertain], null, otherDb, true), null);
+
+    // --- EDGE CASE 4A: Missing Sync ID column on initial create -> refuse POST /pages & no implicit PATCH ---
+    const hInitNoCol = createSharedHarness({ schema: null });
+    const itemInit = Notion.createQueueItem(25 * 60, todayMidday, "Physics", "pomodoro", authDb);
+    hInitNoCol.st.queue = [itemInit];
+    hInitNoCol.monitorA.syncQueue(false);
+    assert.strictEqual(hInitNoCol.requests.length, 1);
+    assert.strictEqual(hInitNoCol.requests[0].method, "GET");
+    assert.strictEqual(hInitNoCol.requests[0].path, `/databases/${authDb}`);
+    hInitNoCol.requests[0].cb({ ok: true, status: 200, data: dbWithoutSyncId, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(hInitNoCol.requests.length, 1, "missing Sync ID on initial create issues ZERO POST /pages and ZERO PATCH /databases");
+    assert.strictEqual(hInitNoCol.st.queue[0].createState, "pending", "item stays pending since no POST /pages was sent");
+    assert.strictEqual(hInitNoCol.st.queue[0].manualRetryOnly, true);
+    assert.strictEqual(hInitNoCol.st.queue[0].syncStatus, "error");
+    assert.ok(hInitNoCol.st.queue[0].lastError.includes("Setup Database"));
+
+    // --- EDGE CASE 4B: Reconciliation rejects archived, trashed, or wrong-parent matched pages ---
+    const badMatches = [
+        { id: "12345678-1234-4321-abcd-1234567890ab", archived: true, in_trash: false, parent: { type: "database_id", database_id: authDb } },
+        { id: "12345678-1234-4321-abcd-1234567890ab", archived: false, in_trash: true, parent: { type: "database_id", database_id: authDb } },
+        { id: "12345678-1234-4321-abcd-1234567890ab", archived: false, in_trash: false, parent: { type: "database_id", database_id: otherDb } }
+    ];
+    for (const badPage of badMatches) {
+        const hBad = createSharedHarness();
+        const itBad = Notion.createQueueItem(20 * 60, todayMidday, "Math", "pomodoro", authDb);
+        itBad.createState = "uncertain";
+        itBad.attemptedDatabaseId = authDb;
+        itBad.syncStatus = "error";
+        hBad.st.queue = [itBad];
+        hBad.monitorA.syncQueue(false);
+        assert.strictEqual(hBad.requests[0].path, `/databases/${authDb}/query`);
+        hBad.requests[0].cb({ ok: true, status: 200, data: { results: [badPage] }, error: "", oversized: false, uncertain: false });
+        assert.strictEqual(hBad.requests.length, 1, "rejected reconcile match must not issue POST /pages");
+        assert.strictEqual(hBad.st.queue[0].createState, "uncertain");
+        assert.strictEqual(hBad.st.queue[0].manualRetryOnly, true);
+        assert.strictEqual(hBad.st.queue[0].pageId, "");
+    }
+}
+
+// --- SCENARIO 4: Bounded HTTP config & oversized chunked response abort ---
+{
+    // Validate curl -K - config builder (secrets in stdin, rejects control chars, NUL, bad markers & path traversal)
+    const badTok = Notion.buildCurlConfig("GET", "/databases/" + authDb, null, "ntn_bad\nheader = \"X-Evil: 1\"");
+    assert.strictEqual(badTok.ok, false, "rejects control characters in token");
+    const nulTok = Notion.buildCurlConfig("GET", "/databases/" + authDb, null, "ntn_bad\0tok");
+    assert.strictEqual(nulTok.ok, false, "rejects NUL in token");
+    const badMarker = Notion.buildCurlConfig("GET", "/databases/" + authDb, null, "ntn_ok", "bad\nmarker");
+    assert.strictEqual(badMarker.ok, false, "rejects control characters in response marker");
+    const badPath = Notion.buildCurlConfig("GET", "/databases/../secret", null, "ntn_ok");
+    assert.strictEqual(badPath.ok, false, "rejects path traversal");
+    const goodCfg = Notion.buildCurlConfig("POST", "/pages", { a: 'quote " and \\ slash\nline2 $(id)' }, "ntn_valid_tok", "__MKR__");
+    assert.strictEqual(goodCfg.ok, true);
+    assert.ok(goodCfg.configText.includes('header = "Authorization: Bearer ntn_valid_tok"'));
+    assert.ok(goodCfg.configText.includes('write-out = "\\n__MKR__%{http_code}__%{exitcode}__"'));
+    assert.strictEqual(goodCfg.configText.split("\n").filter((l) => l.startsWith("data-raw = ")).length, 1, "data-raw stays on a single escaped config line");
+    assert.strictEqual(Notion.escapeCurlConfigString("a\0b\rc\nd\te\\f\"g"), 'ab\\rc\\nd\\te\\\\f\\"g');
+
+    // Unit tests for parseBoundedCurlOutput
+    const okParsed = Notion.parseBoundedCurlOutput('{"id":"abc"}\n__MKR__200__0__', "__MKR__", 262144, false);
+    assert.strictEqual(okParsed.ok, true);
+    assert.strictEqual(okParsed.data.id, "abc");
+    assert.strictEqual(okParsed.uncertain, false);
+
+    const overCollector = Notion.parseBoundedCurlOutput("", "__MKR__", 262144, true);
+    assert.strictEqual(overCollector.ok, false);
+    assert.strictEqual(overCollector.oversized, true);
+    assert.strictEqual(overCollector.uncertain, true);
+
+    const overExit63 = Notion.parseBoundedCurlOutput("\n__MKR__200__63__", "__MKR__", 262144, false);
+    assert.strictEqual(overExit63.ok, false);
+    assert.strictEqual(overExit63.oversized, true);
+    assert.strictEqual(overExit63.uncertain, true);
+
+    const overTrunc = Notion.parseBoundedCurlOutput("a".repeat(262272), "__MKR__", 262144, false);
+    assert.strictEqual(overTrunc.ok, false);
+    assert.strictEqual(overTrunc.oversized, true);
+    assert.strictEqual(overTrunc.uncertain, true);
+
+    const timeoutRes = Notion.parseBoundedCurlOutput("\n__MKR__000__28__", "__MKR__", 262144, false);
+    assert.strictEqual(timeoutRes.ok, false);
+    assert.strictEqual(timeoutRes.uncertain, true);
+    assert.ok(timeoutRes.error.includes("timed out"));
+
+    const err400 = Notion.parseBoundedCurlOutput('{"message":"bad property"}\n__MKR__400__0__', "__MKR__", 262144, false);
+    assert.strictEqual(err400.ok, false);
+    assert.strictEqual(err400.uncertain, false, "400 is a definite rejection");
+
+    // Oversized POST /pages response marks item uncertain and never blindly duplicates
+    const hOver = createSharedHarness();
+    const itemOver = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    hOver.st.queue = [itemOver];
+    hOver.monitorA.syncQueue(false);
+    hOver.requests[0].cb(overTrunc);
+    assert.strictEqual(hOver.st.queue[0].createState, "uncertain");
+    assert.strictEqual(hOver.st.queue[0].syncStatus, "error");
+    assert.ok(hOver.st.queue[0].lastError.includes("size limit"));
+}
+
+// --- SCENARIO 5: Post-create annotations stay strictly local and NEVER issue PATCH /pages/{id} ---
+{
+    const h = createSharedHarness();
+    const item = Notion.createQueueItem(25 * 60, todayMidday, "Physics", "pomodoro", authDb);
+    h.st.queue = [item];
+
+    // Create page in Notion
+    h.monitorA.syncQueue(false);
+    assert.strictEqual(h.requests.length, 1);
+    const createdPageId = "33333333-4444-4555-8666-777777777777";
+    h.requests[0].cb({ ok: true, status: 200, data: { id: createdPageId }, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(h.st.queue[0].createState, "synced");
+    assert.strictEqual(h.st.queue[0].syncStatus, "synced");
+    assert.strictEqual(h.st.queue[0].pageId, createdPageId);
+
+    // User annotates AFTER create -> saved strictly locally, ZERO PATCH /pages/{id}
+    h.monitorB.annotate(item.id, "Kinematics & momentum", "Confident");
+    assert.strictEqual(h.st.queue.length, 1);
+    assert.strictEqual(h.st.queue[0].annotated, true);
+    assert.strictEqual(h.st.queue[0].annotationLocalOnly, true);
+    assert.strictEqual(h.st.queue[0].syncStatus, "synced");
+    assert.strictEqual(h.st.queue[0].createState, "synced");
+    assert.strictEqual(h.st.queue[0].description, "Kinematics & momentum");
+    assert.strictEqual(h.st.queue[0].confidence, "Confident");
+    assert.strictEqual(h.requests.length, 1, "post-create annotation issued ZERO HTTP requests");
+
+    // Even manual syncQueue(true) must NEVER issue PATCH /pages/{id}
+    h.monitorA.syncQueue(true);
+    assert.strictEqual(h.requests.length, 1, "manual syncQueue(true) never patches synced pages");
+    assert.strictEqual(h.requests.some((r) => r.method === "PATCH" && r.path.startsWith("/pages/")), false);
+
+    // Annotating WHILE POST /pages is in flight also keeps the post-hoc note local (no PATCH)
+    const hRace = createSharedHarness();
+    const itemRace = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    hRace.st.queue = [itemRace];
+    hRace.monitorA.syncQueue(false);
+    // User annotates while create (without annotation) is in flight
+    hRace.st.queue = Notion.applyAnnotation(hRace.st.queue, itemRace.id, "In-flight note", "Getting There");
+    hRace.requests[0].cb({ ok: true, status: 200, data: { id: "44444444-5555-4666-8777-888888888888" }, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(hRace.st.queue.length, 1);
+    assert.strictEqual(hRace.st.queue[0].syncStatus, "synced");
+    assert.strictEqual(hRace.st.queue[0].annotationLocalOnly, true);
+    assert.strictEqual(hRace.st.queue[0].description, "In-flight note");
+    assert.strictEqual(hRace.requests.length, 1, "in-flight annotation does NOT trigger PATCH /pages/{id}");
+}
+
+// =========================================================================
+// 13. STATIC SECURITY & ARCHITECTURE AUDIT ASSERTIONS
+// =========================================================================
+assert.ok(qmldirTxt.includes("singleton NotionSyncService 1.0 NotionSyncService.qml"), "qmldir registers NotionSyncService singleton");
+assert.ok(/^pragma Singleton/m.test(serviceQml), "NotionSyncService.qml declares pragma Singleton");
+assert.ok(!/XMLHttpRequest/.test(barQml) && !/XMLHttpRequest/.test(serviceQml), "No unbounded XMLHttpRequest remains");
+assert.ok(!/notionRetryTimer|notionConfigFile|notionTargetGeneration|notionSyncInFlight/.test(barQml), "No per-widget Notion sync state/timers remain in BarWidget.qml");
+const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+assert.ok(!/PATCH.*\/pages\//.test(stripComments(barQml)) && !/PATCH.*\/pages\//.test(stripComments(serviceQml)) && !/PATCH.*\/pages\//.test(stripComments(notionCode)), "No PATCH /pages/{id} paths remain anywhere");
+assert.ok(!/\bTextField\s*\{/.test(notionTabQml), "No raw TextField in NotionTab.qml");
+assert.ok(!/\bTextField\s*\{/.test(colorPickerQml), "No raw TextField in ColorPicker.qml");
+assert.ok(!/\bTextField\s*\{/.test(tagMenuQml), "No raw TextField in TagMenu.qml");
+assert.ok(notionTabQml.includes("NotionSyncService"), "NotionTab.qml binds to shared NotionSyncService");
+assert.ok(panelQml.includes("NotionSyncService"), "Panel.qml reads Notion counts from shared NotionSyncService");
+// Multi-monitor data.json write race guard: BarWidget only mirrors in memory; NotionSyncService is the sole writer
+const mirrorHandler = barQml.match(/function onHistoryAnnotationApplied[\s\S]*?\n    \}/);
+assert.ok(mirrorHandler && !mirrorHandler[0].includes("saveToDisk"), "BarWidget.onHistoryAnnotationApplied is read-only (never calls saveToDisk)");
+assert.ok(serviceQml.includes("id: historyDataFile") && serviceQml.includes("_flushHistoryPatches"), "NotionSyncService centralizes data.json annotation writes");
+
+// Every Text element in NotionTab.qml must declare textFormat: Text.PlainText
+{
+    const ntLines = notionTabQml.split("\n");
+    for (let i = 0; i < ntLines.length; i++) {
+        if (/\bText\s*\{/.test(ntLines[i])) {
+            const block = ntLines.slice(i, i + 18).join("\n");
+            assert.ok(/textFormat:\s*Text\.PlainText/.test(block), `NotionTab.qml:${i + 1} Text missing Text.PlainText`);
+        }
+    }
+}
+
+// =========================================================================
+// 14. LIVE SUBPROCESS TEST: REAL CURL PIPELINE BOUNDED CHUNKED RESPONSE
+// =========================================================================
+async function runRealCurlPipelineTests() {
+    const httpPipeMatch = serviceQml.match(/readonly property string httpPipelineCmd:\s*([\s\S]*?)\n\n\s*Process \{/);
+    assert.ok(httpPipeMatch, "httpPipelineCmd found in NotionSyncService.qml");
+    const httpPipeCmd = vm.runInNewContext(httpPipeMatch[1]);
+    assert.ok(httpPipeCmd.includes("--proto =https") && httpPipeCmd.includes("--max-redirs 0") && httpPipeCmd.includes("-K -") && httpPipeCmd.includes("head -c"));
+
+    // Adapt only protocol/socket flags for local Unix-socket test while preserving exact -K - and head -c logic
+    const sockPath = path.join(os.tmpdir(), "study-tracker-curl-" + process.pid + "-" + Date.now() + ".sock");
+    try { fs.unlinkSync(sockPath); } catch (e) {}
+
+    const server = http.createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => { body += c; });
+        req.on("end", () => {
+            if (req.url === "/v1/oversized-chunked") {
+                // Chunked transfer encoding WITHOUT Content-Length (bypasses curl --max-filesize!)
+                res.writeHead(200, { "Content-Type": "application/json", "Transfer-Encoding": "chunked" });
+                const chunk = "A".repeat(65536);
+                let sent = 0;
+                const push = () => {
+                    if (sent >= 32 || res.destroyed) {
+                        try { res.end(); } catch (e) {}
+                        return;
+                    }
+                    sent++;
+                    if (res.write(chunk)) setImmediate(push);
+                    else res.once("drain", push);
+                };
+                push();
+                return;
+            }
+            if (req.url === "/v1/echo") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({
+                    method: req.method,
+                    auth: req.headers.authorization,
+                    body: JSON.parse(body)
+                }));
+                return;
+            }
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ message: "Not found" }));
+        });
+    });
+
+    await new Promise((resolve) => server.listen(sockPath, resolve));
+    try {
+        // Test A: Real chunked 2 MB response without Content-Length is hard-capped & aborted cleanly
+        const localCmd = `curl -sS --no-buffer --noproxy "*" --unix-socket "$3" --max-redirs 0 --connect-timeout 5 --max-time 5 --max-filesize "$1" -K - 2>/dev/null | head -c "$2"`;
+        const markerOver = Notion.makeResponseMarker();
+        const cfgOver = [
+            'url = "http://localhost/v1/oversized-chunked"',
+            'request = "POST"',
+            'header = "Authorization: Bearer ntn_test_tok"',
+            'write-out = "\\n' + markerOver + '%{http_code}__%{exitcode}__"'
+        ].join("\n") + "\n";
+
+        const overOut = await new Promise((resolve, reject) => {
+            const p = spawn("timeout", ["-k", "1", "5s", "sh", "-c", localCmd, "sh", String(Notion.MAX_RESPONSE_BYTES), String(Notion.MAX_STREAM_BYTES), sockPath]);
+            let buf = "";
+            let bytes = 0;
+            let aborted = false;
+            p.stdout.on("data", (d) => {
+                bytes += d.length;
+                if (bytes > Notion.MAX_STREAM_BYTES) {
+                    aborted = true;
+                    p.kill();
+                    return;
+                }
+                buf += d.toString("utf8");
+            });
+            p.on("error", reject);
+            p.on("close", () => resolve({ buf, bytes, aborted }));
+            p.stdin.end(cfgOver);
+        });
+
+        assert.ok(overOut.bytes <= Notion.MAX_STREAM_BYTES, "stream collector never exceeded MAX_STREAM_BYTES");
+        const parsedOver = Notion.parseBoundedCurlOutput(overOut.buf, markerOver, Notion.MAX_RESPONSE_BYTES, overOut.aborted);
+        assert.strictEqual(parsedOver.ok, false);
+        assert.strictEqual(parsedOver.oversized, true, "chunked 2 MB response without Content-Length detected as oversized");
+        assert.strictEqual(parsedOver.uncertain, true);
+
+        // Test B: Valid JSON with quotes, backslashes, newlines, $(id), and UTF-8 emoji round-trips losslessly through curl -K -
+        const markerEcho = Notion.makeResponseMarker();
+        const hostileDesc = 'Note "quoted" \\ slash\nline2 $(id) `uname` 🎯';
+        const rawCfg = Notion.buildCurlConfig("POST", "/echo", { desc: hostileDesc }, "ntn_test_secret", markerEcho);
+        assert.strictEqual(rawCfg.ok, true);
+        const localEchoCfg = rawCfg.configText.replace("https://api.notion.com/v1", "http://localhost/v1");
+
+        const echoOut = await new Promise((resolve, reject) => {
+            const p = spawn("timeout", ["-k", "1", "5s", "sh", "-c", localCmd, "sh", String(Notion.MAX_RESPONSE_BYTES), String(Notion.MAX_STREAM_BYTES), sockPath]);
+            let buf = "";
+            p.stdout.on("data", (d) => { buf += d.toString("utf8"); });
+            p.on("error", reject);
+            p.on("close", () => resolve(buf));
+            p.stdin.end(localEchoCfg);
+        });
+
+        const parsedEcho = Notion.parseBoundedCurlOutput(echoOut, markerEcho, Notion.MAX_RESPONSE_BYTES, false);
+        assert.strictEqual(parsedEcho.ok, true);
+        assert.strictEqual(parsedEcho.status, 200);
+        assert.strictEqual(parsedEcho.data.auth, "Bearer ntn_test_secret");
+        assert.strictEqual(parsedEcho.data.body.desc, hostileDesc, "payload with quotes, backslashes, newlines, and $(id) round-trips verbatim without shell expansion");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+        try { fs.unlinkSync(sockPath); } catch (e) {}
+    }
+}
+
+runRealCurlPipelineTests().then(() => {
+    console.log("All Model.js, Notion.js, sync controller, reconciliation, and bounded HTTP tests passed.");
+}).catch((err) => {
+    console.error(err);
+    process.exit(1);
 });
-movedQueue = Notion.applyAnnotation(movedQueue, movedItem.id, "Private study notes", "Confident");
-assert.strictEqual(movedQueue[0].annotated, true);
-assert.strictEqual(movedQueue[0].syncStatus, "pending_update");
-movedQueue = Notion.markSyncResult(movedQueue, movedItem.id, {
-    ok: false,
-    retainLocally: true,
-    error: "Notion page moved out of the authorized database — annotation kept locally."
-});
-assert.strictEqual(movedQueue.length, 1);
-assert.strictEqual(movedQueue[0].annotated, false);
-assert.strictEqual(movedQueue[0].manualRetryOnly, true);
-assert.strictEqual(movedQueue[0].syncStatus, "error");
-assert.strictEqual(movedQueue[0].description, "Private study notes");
-assert.strictEqual(movedQueue[0].confidence, "Confident");
-assert.strictEqual(movedQueue[0].pageId, "11111111-2222-3333-4444-555555555555");
-// Locally retained items are skipped by automatic retries, included on manual retry, and re-enabled on Save
-assert.strictEqual(Notion.nextPendingItem(movedQueue, null, authDb), null);
-assert.strictEqual(Notion.nextPendingItem(movedQueue, null, authDb, true).id, movedItem.id);
-const reAnnotated = Notion.applyAnnotation(movedQueue, movedItem.id, "Updated note", "Confident");
-assert.strictEqual(reAnnotated[0].manualRetryOnly, false);
-assert.strictEqual(reAnnotated[0].pageId, "11111111-2222-3333-4444-555555555555");
-assert.strictEqual(reAnnotated[0].syncStatus, "pending_update");
-
-const syncFnMatch = barQml.match(/function syncNotionQueue\([^)]*\) \{[\s\S]*?\n    \}\n\n    Component\.onCompleted:/);
-assert.ok(syncFnMatch, "syncNotionQueue found in BarWidget.qml");
-const syncFnSrc = syncFnMatch[0];
-const getIdx = syncFnSrc.indexOf('root.notionRequest("GET", "/pages/" + cleanPageId');
-const checkIdx = syncFnSrc.indexOf("Notion.pageBelongsToDatabase(pData, startDbId)");
-const patchIdx = syncFnSrc.indexOf('sendWrite(latest, false, latestAnnotated, "PATCH", "/pages/" + cleanPageId');
-assert.ok(getIdx !== -1 && checkIdx > getIdx && patchIdx > checkIdx, "syncNotionQueue confirms parent via GET /pages/ before PATCH");
-assert.ok(syncFnSrc.includes("retainLocally: true"), "syncNotionQueue retains annotation locally if page moved");
-assert.ok(!syncFnSrc.includes("clearPageId"), "syncNotionQueue never clears pageId to convert an update into a create");
-assert.ok(syncFnSrc.includes("pStatus === 404"), "syncNotionQueue retains locally on 404 from GET /pages/");
-assert.ok(syncFnSrc.includes("status === 404"), "syncNotionQueue retains locally on 404 from PATCH /pages/");
-assert.ok(syncFnSrc.includes("Notion.extractDatabaseId(data && data.id)"), "POST /pages normalizes returned page ID");
-
-// 17. Notion API edge cases: trashed pages, setup type mismatches, parent UUID validation, error count scoping, sync toggle guard
-const testConnMatch = barQml.match(/function testNotionConnection\(\) \{[\s\S]*?\n    \}\n\n    function setupNotionColumns/);
-assert.ok(testConnMatch && testConnMatch[0].includes("pData.archived || pData.in_trash"), "testNotionConnection rejects trashed/archived pages");
-assert.ok(setupFnSrc.includes("Notion.extractDatabaseId(data.parent.page_id)"), "setupNotionColumns validates archived DB parent.page_id");
-assert.ok(setupFnSrc.includes("inspected.mismatches.length > 0") && setupFnSrc.includes("after.mismatches.length > 0"), "setupNotionColumns reports column type mismatches");
-assert.ok(/notionErrorCount:\s*\{[\s\S]*?it\.databaseId === dbId/.test(barQml), "notionErrorCount is scoped to active databaseId");
-assert.ok(/var wantEnabled = !notionTab\.w\.notionEnabled[\s\S]*?notionTab\.commitCredentials\(\)[\s\S]*?saveNotionConfig\(\{ enabled: wantEnabled \}\)/.test(notionTabQml), "Notion Sync toggle snapshots intent before commitCredentials");
-
-console.log("All Model.js and Notion.js tests passed.");

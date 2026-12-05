@@ -237,6 +237,7 @@ Item {
                         Text {
                             Layout.fillWidth: true
                             elide: Text.ElideRight
+                            textFormat: Text.PlainText
                             text: modelData
                             font.family: Style.font.family
                             font.pixelSize: Style.font.body
@@ -306,6 +307,7 @@ Item {
                 Text {
                     anchors.centerIn: parent
                     visible: tagMenuList.count === 0
+                    textFormat: Text.PlainText
                     text: "Enter → create \"" + tagInput.text.trim() + "\""
                     width: parent.width
                     horizontalAlignment: Text.AlignHCenter

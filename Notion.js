@@ -1,11 +1,18 @@
-// Notion.js - Pure logic & payload builders for Study Tracker Notion sync
+// Notion.js - Pure logic, payload builders, bounded HTTP helpers, and sync controller for Study Tracker
 
 var API_BASE = "https://api.notion.com/v1";
 var API_VERSION = "2022-06-28";
 var DEFAULT_MIN_MINUTES = 10;
 var MAX_SYNCED_UNANNOTATED = 50;
+var MAX_LOCAL_ANNOTATED = 100;
+var MAX_RESPONSE_BYTES = 262144; // 256 KB hard response body cap
+var MAX_STREAM_BYTES = 262272;   // 256 KB body + 128 B trailer headroom
+var CONNECT_TIMEOUT_SEC = 10;
+var REQUEST_TIMEOUT_SEC = 15;
+var MAX_CONFIG_FILE_BYTES = 524288;  // 512 KB cap for notion.json
+var MAX_QUEUE_FILE_BYTES = 2097152;  // 2 MB cap for notion-queue.json
 
-var COLUMN_ORDER = ["tag", "duration", "description", "confidence", "depth", "date"];
+var COLUMN_ORDER = ["tag", "duration", "description", "confidence", "depth", "date", "syncId"];
 
 var DEFAULT_COLUMNS = {
     tag: "Tag",
@@ -13,7 +20,8 @@ var DEFAULT_COLUMNS = {
     description: "Description",
     confidence: "Confidence",
     depth: "Depth",
-    date: "Date"
+    date: "Date",
+    syncId: "Sync ID"
 };
 
 var COLUMN_TYPES = {
@@ -22,7 +30,8 @@ var COLUMN_TYPES = {
     description: "title",
     confidence: "select",
     depth: "select",
-    date: "date"
+    date: "date",
+    syncId: "rich_text"
 };
 
 var CONFIDENCE_OPTIONS = [
@@ -134,9 +143,35 @@ function extractDatabaseId(input) {
     return "";
 }
 
+function generateClientSessionId() {
+    var hex = "0123456789abcdef";
+    var parts = [8, 4, 4, 4, 12];
+    var out = [];
+    for (var p = 0; p < parts.length; p++) {
+        var seg = "";
+        for (var i = 0; i < parts[p]; i++) {
+            var r = Math.floor(Math.random() * 16);
+            if (p === 2 && i === 0) r = 4; // UUID v4
+            else if (p === 3 && i === 0) r = (r & 0x3) | 0x8; // RFC 4122 variant
+            seg += hex.charAt(r);
+        }
+        out.push(seg);
+    }
+    return out.join("-");
+}
+
+function normalizeClientSessionId(id) {
+    if (typeof id !== "string") return "";
+    var clean = id.trim();
+    if (clean.length < 8 || clean.length > 128) return "";
+    if (/[\x00-\x1f\x7f]/.test(clean)) return "";
+    return clean;
+}
+
 function normalizeColumnNames(custom) {
     var res = {};
     for (var k in DEFAULT_COLUMNS) {
+        if (!Object.prototype.hasOwnProperty.call(DEFAULT_COLUMNS, k)) continue;
         var v = custom && typeof custom[k] === "string" ? custom[k].trim() : "";
         res[k] = v.length > 0 ? v : DEFAULT_COLUMNS[k];
     }
@@ -150,6 +185,18 @@ function extractDbTitle(dbResponse) {
         out += (dbResponse.title[i] && dbResponse.title[i].plain_text) ? dbResponse.title[i].plain_text : "";
     }
     return out.trim();
+}
+
+function extractRichTextPlain(propObj) {
+    if (!propObj || !Array.isArray(propObj.rich_text)) return "";
+    var out = "";
+    for (var i = 0; i < propObj.rich_text.length; i++) {
+        var span = propObj.rich_text[i];
+        if (!span) continue;
+        if (typeof span.plain_text === "string") out += span.plain_text;
+        else if (span.text && typeof span.text.content === "string") out += span.text.content;
+    }
+    return out;
 }
 
 // Inspects GET /v1/databases/{id} response; strictly additive missingPatch never overwrites user columns
@@ -322,6 +369,7 @@ function buildColumnDefinition(key, seedTags, tagColorFn, dateColName) {
     if (key === "confidence") return { select: { options: CONFIDENCE_OPTIONS } };
     if (key === "depth") return { select: { options: DEPTH_OPTIONS } };
     if (key === "date") return { date: {} };
+    if (key === "syncId") return { rich_text: {} };
     return { rich_text: {} };
 }
 
@@ -355,7 +403,7 @@ function buildTipCalloutPayload() {
                 rich_text: [{
                     type: "text",
                     text: {
-                        content: "Tip: Drag columns into any order you like (e.g. Tag, Duration, Description, Confidence, Depth, Date). You can freely reorder, rename, or add custom columns without breaking sync — delete this note anytime."
+                        content: "Tip: Drag columns into any order you like (e.g. Tag, Duration, Description, Confidence, Depth, Date). You can hide the Sync ID column in your view — it prevents duplicate entries during retries. Delete this note anytime."
                     }
                 }],
                 icon: { type: "emoji", emoji: "💡" },
@@ -373,6 +421,13 @@ function resolveColumnForWrite(key, schema, columnNames) {
     }
     var names = normalizeColumnNames(columnNames);
     return names[key] || "";
+}
+
+function resolveSyncIdColumn(schema) {
+    if (!schema || !schema.columns || !schema.columns.syncId) return "";
+    var col = schema.columns.syncId;
+    if (!col.exists || !col.typeMatches || col.type !== "rich_text") return "";
+    return String(col.name || "").trim();
 }
 
 function buildCreatePagePayload(databaseId, entry, schema, columnNames) {
@@ -426,50 +481,327 @@ function buildCreatePagePayload(databaseId, entry, schema, columnNames) {
         props[dateCol] = { date: dateVal };
     }
 
+    var syncIdCol = resolveColumnForWrite("syncId", schema, columnNames);
+    var cleanClientId = normalizeClientSessionId(entry.clientSessionId);
+    if (syncIdCol && cleanClientId) {
+        props[syncIdCol] = { rich_text: [{ text: { content: cleanClientId } }] };
+    }
+
     return {
         parent: { database_id: databaseId },
         properties: props
     };
 }
 
-function buildUpdatePagePayload(entry, schema, columnNames) {
-    var names = normalizeColumnNames(columnNames);
-    var descIsTitle = (!schema || schema.descriptionIsTitle !== false);
-    var props = {};
-
-    var desc = String(entry.description || "").trim().slice(0, 2000);
-    if (desc.length > 0) {
-        if (descIsTitle) {
-            var titleProp = (schema && schema.titleProp) ? schema.titleProp : names.description;
-            props[titleProp] = { title: [{ text: { content: desc } }] };
-        } else {
-            var descCol = resolveColumnForWrite("description", schema, columnNames);
-            if (descCol) {
-                props[descCol] = { rich_text: [{ text: { content: desc } }] };
-            }
-        }
-    }
-
-    var conf = String(entry.confidence || "").trim();
-    if (conf.length > 0) {
-        var confCol = resolveColumnForWrite("confidence", schema, columnNames);
-        if (confCol) {
-            props[confCol] = { select: { name: conf } };
-        }
-    }
-
-    return { properties: props };
+function buildReconcileQueryPayload(syncIdColName, clientSessionId) {
+    var col = String(syncIdColName || "").trim();
+    var cleanId = normalizeClientSessionId(clientSessionId);
+    if (!col || !cleanId) return null;
+    return {
+        filter: {
+            property: col,
+            rich_text: { equals: cleanId }
+        },
+        page_size: 1
+    };
 }
 
-// Queue helpers (pure, return new arrays for clean QML property change notifications)
-function createQueueItem(durationSeconds, endDate, tag, mode, databaseId) {
+function evaluateReconcileResponse(res, expectedDatabaseId, clientSessionId, syncIdColName) {
+    var cleanId = normalizeClientSessionId(clientSessionId);
+    if (!cleanId) {
+        return { outcome: "inconclusive", pageId: "", error: "Missing session sync ID" };
+    }
+    if (!res || !res.ok || res.status !== 200 || res.oversized || !res.data || !Array.isArray(res.data.results)) {
+        return {
+            outcome: "inconclusive",
+            pageId: "",
+            error: (res && res.error) ? String(res.error) : "Could not verify whether session exists in Notion"
+        };
+    }
+    if (res.data.results.length === 0) {
+        return { outcome: "absent", pageId: "", error: "" };
+    }
+    var page = res.data.results[0];
+    if (!pageBelongsToDatabase(page, expectedDatabaseId)) {
+        return {
+            outcome: "inconclusive",
+            pageId: "",
+            error: "Matching Notion page could not be verified in the authorized database"
+        };
+    }
+    var pageId = extractDatabaseId(page && page.id);
+    if (!pageId) {
+        return {
+            outcome: "inconclusive",
+            pageId: "",
+            error: "Matching Notion page returned an invalid page ID"
+        };
+    }
+    if (page && page.properties && syncIdColName && Object.prototype.hasOwnProperty.call(page.properties, syncIdColName)) {
+        var foundSyncId = extractRichTextPlain(page.properties[syncIdColName]).trim();
+        if (foundSyncId !== cleanId) {
+            return {
+                outcome: "inconclusive",
+                pageId: "",
+                error: "Reconciliation response did not match session sync ID"
+            };
+        }
+    }
+    return { outcome: "found", pageId: pageId, error: "" };
+}
+
+// -------------------------------------------------------------------------
+// Bounded HTTP Helpers (curl -K - via stdin, hard byte cap, zero token argv)
+// -------------------------------------------------------------------------
+function utf8ByteLength(str) {
+    var s = String(str || "");
+    var bytes = 0;
+    for (var i = 0; i < s.length; i++) {
+        var code = s.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {
+            var next = s.charCodeAt(i + 1);
+            if (next >= 0xDC00 && next <= 0xDFFF) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+function escapeCurlConfigString(str) {
+    return String(str || "")
+        .replace(/\0/g, "")
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, "\\r")
+        .replace(/\n/g, "\\n")
+        .replace(/\t/g, "\\t");
+}
+
+function isValidNotionPath(path) {
+    if (typeof path !== "string") return false;
+    if (path.length < 2 || path.length > 256) return false;
+    if (path.indexOf("..") !== -1) return false;
+    return /^\/[A-Za-z0-9/_-]+$/.test(path);
+}
+
+function isValidToken(token) {
+    if (typeof token !== "string") return false;
+    var clean = token.trim();
+    if (clean.length === 0 || clean.length > 512) return false;
+    return !/[\x00-\x1f\x7f]/.test(clean);
+}
+
+function makeResponseMarker() {
+    var r1 = Math.floor(Math.random() * 1000000000).toString(36);
+    var r2 = (Date.now() % 1000000000).toString(36);
+    return "__ST_NOTION_END_" + r1 + "_" + r2 + "__";
+}
+
+function isValidResponseMarker(marker) {
+    return typeof marker === "string" && /^[A-Za-z0-9_]{4,80}$/.test(marker);
+}
+
+function buildCurlConfig(method, path, bodyObj, token, marker) {
+    var m = String(method || "").toUpperCase();
+    if (m !== "GET" && m !== "POST" && m !== "PATCH") {
+        return { ok: false, error: "Unsupported HTTP method" };
+    }
+    if (!isValidNotionPath(path)) {
+        return { ok: false, error: "Invalid Notion API path" };
+    }
+    if (!isValidToken(token)) {
+        return { ok: false, error: "Notion integration token is missing or invalid" };
+    }
+    var cleanToken = String(token).trim();
+    var mkr = marker ? String(marker) : makeResponseMarker();
+    if (!isValidResponseMarker(mkr)) {
+        return { ok: false, error: "Invalid response marker" };
+    }
+    var lines = [
+        'url = "' + escapeCurlConfigString(API_BASE + path) + '"',
+        'request = "' + m + '"',
+        "connect-timeout = " + CONNECT_TIMEOUT_SEC,
+        "max-time = " + REQUEST_TIMEOUT_SEC,
+        'header = "Authorization: Bearer ' + escapeCurlConfigString(cleanToken) + '"',
+        'header = "Notion-Version: ' + API_VERSION + '"',
+        'header = "Content-Type: application/json"'
+    ];
+    if (bodyObj !== null && bodyObj !== undefined) {
+        var json = JSON.stringify(bodyObj);
+        if (typeof json !== "string" || /[\r\n\0]/.test(json)) {
+            return { ok: false, error: "Invalid request payload" };
+        }
+        lines.push('data-raw = "' + escapeCurlConfigString(json) + '"');
+    }
+    lines.push('write-out = "\\n' + escapeCurlConfigString(mkr) + '%{http_code}__%{exitcode}__"');
+    return {
+        ok: true,
+        marker: mkr,
+        configText: lines.join("\n") + "\n"
+    };
+}
+
+function isUncertainHttpOutcome(status, curlExitCode, oversized, parseError) {
+    if (oversized || parseError) return true;
+    if (curlExitCode !== 0) return true;
+    if (status === 0 || status === 408 || status >= 500) return true;
+    return false;
+}
+
+function parseBoundedCurlOutput(rawText, marker, maxBodyBytes, abortedOversized) {
+    var limit = (typeof maxBodyBytes === "number" && maxBodyBytes > 0) ? Math.floor(maxBodyBytes) : MAX_RESPONSE_BYTES;
+    if (abortedOversized) {
+        return {
+            ok: false,
+            status: 0,
+            data: null,
+            error: "Notion response exceeded size limit",
+            oversized: true,
+            uncertain: true
+        };
+    }
+    var raw = String(rawText || "");
+    var mkr = String(marker || "");
+    var idx = mkr.length > 0 ? raw.lastIndexOf(mkr) : -1;
+    if (idx === -1) {
+        if (utf8ByteLength(raw) >= limit) {
+            return {
+                ok: false,
+                status: 0,
+                data: null,
+                error: "Notion response exceeded size limit",
+                oversized: true,
+                uncertain: true
+            };
+        }
+        if (raw.length === 0) {
+            return {
+                ok: false,
+                status: 0,
+                data: null,
+                error: "Offline or network unreachable",
+                oversized: false,
+                uncertain: true
+            };
+        }
+        return {
+            ok: false,
+            status: 0,
+            data: null,
+            error: "Incomplete or truncated response from Notion",
+            oversized: false,
+            uncertain: true
+        };
+    }
+
+    var trailer = raw.slice(idx + mkr.length);
+    var match = trailer.match(/^(\d{3})__(\d+)__$/);
+    if (!match) {
+        return {
+            ok: false,
+            status: 0,
+            data: null,
+            error: "Incomplete or truncated response from Notion",
+            oversized: utf8ByteLength(raw) >= limit,
+            uncertain: true
+        };
+    }
+
+    var bodyEnd = (idx > 0 && raw.charAt(idx - 1) === "\n") ? (idx - 1) : idx;
+    var body = raw.slice(0, bodyEnd);
+    var httpStatus = parseInt(match[1], 10);
+    var curlExit = parseInt(match[2], 10);
+
+    if (curlExit === 63 || utf8ByteLength(body) > limit) {
+        return {
+            ok: false,
+            status: httpStatus,
+            data: null,
+            error: "Notion response exceeded size limit",
+            oversized: true,
+            uncertain: true
+        };
+    }
+    if (curlExit === 28) {
+        return {
+            ok: false,
+            status: 0,
+            data: null,
+            error: "Notion request timed out",
+            oversized: false,
+            uncertain: true
+        };
+    }
+    if (curlExit !== 0) {
+        return {
+            ok: false,
+            status: 0,
+            data: null,
+            error: "Offline or network unreachable",
+            oversized: false,
+            uncertain: true
+        };
+    }
+
+    var parsed = null;
+    try {
+        if (body.length > 0) parsed = JSON.parse(body);
+    } catch (e) {}
+
+    if (httpStatus >= 200 && httpStatus < 300) {
+        if (!parsed || typeof parsed !== "object") {
+            return {
+                ok: false,
+                status: httpStatus,
+                data: null,
+                error: "Unexpected response from Notion (possible captive portal or proxy)",
+                oversized: false,
+                uncertain: true
+            };
+        }
+        return {
+            ok: true,
+            status: httpStatus,
+            data: parsed,
+            error: "",
+            oversized: false,
+            uncertain: false
+        };
+    }
+
+    return {
+        ok: false,
+        status: httpStatus,
+        data: parsed,
+        error: parseNotionError(httpStatus, body),
+        oversized: false,
+        uncertain: isUncertainHttpOutcome(httpStatus, 0, false, false)
+    };
+}
+
+// -------------------------------------------------------------------------
+// Queue Helpers (pure, return new arrays for clean QML property updates)
+// -------------------------------------------------------------------------
+function createQueueItem(durationSeconds, endDate, tag, mode, databaseId, clientSessionId) {
     var dur = Math.max(60, Math.floor(durationSeconds || 0));
     var end = (endDate instanceof Date) ? new Date(endDate.getTime()) : new Date(endDate);
     if (isNaN(end.getTime())) end = new Date();
     var start = new Date(end.getTime() - dur * 1000);
     return {
         id: "nq_" + end.getTime() + "_" + Math.floor(Math.random() * 10000),
+        clientSessionId: normalizeClientSessionId(clientSessionId) || generateClientSessionId(),
         databaseId: String(databaseId || "").trim(),
+        attemptedDatabaseId: "",
         tag: String(tag || "General").trim() || "General",
         mode: mode || "pomodoro",
         durationSeconds: dur,
@@ -478,7 +810,10 @@ function createQueueItem(durationSeconds, endDate, tag, mode, databaseId) {
         description: "",
         confidence: "",
         pageId: "",
-        syncStatus: "pending_create", // "pending_create" | "pending_update" | "synced" | "error"
+        createState: "pending",       // "pending" | "uncertain" | "synced"
+        syncStatus: "pending_create", // "pending_create" | "synced" | "error"
+        annotationLocalOnly: false,
+        manualRetryOnly: false,
         lastError: "",
         annotated: false,
         createdAt: end.toISOString()
@@ -489,6 +824,83 @@ function cloneItem(it) {
     return Object.assign({}, it);
 }
 
+function normalizeQueueItem(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    var next = cloneItem(raw);
+    next.id = String(next.id || ("nq_" + Date.now() + "_" + Math.floor(Math.random() * 10000)));
+    next.clientSessionId = normalizeClientSessionId(next.clientSessionId) || generateClientSessionId();
+    next.databaseId = String(next.databaseId || "").trim();
+    next.attemptedDatabaseId = extractDatabaseId(next.attemptedDatabaseId) || String(next.attemptedDatabaseId || "").trim();
+    next.tag = String(next.tag || "General").trim() || "General";
+    next.mode = String(next.mode || "pomodoro");
+    next.durationSeconds = Math.max(60, Math.floor(Number(next.durationSeconds) || 60));
+    next.startIso = String(next.startIso || "");
+    next.endIso = String(next.endIso || "");
+    next.description = String(next.description || "").trim().slice(0, 2000);
+    next.confidence = String(next.confidence || "").trim();
+    next.pageId = extractDatabaseId(next.pageId) || String(next.pageId || "").trim();
+    next.annotated = Boolean(next.annotated);
+    next.manualRetryOnly = Boolean(next.manualRetryOnly);
+    next.lastError = String(next.lastError || "");
+    next.createdAt = String(next.createdAt || "");
+
+    // Post-create pages are never patched via Notion API; legacy pending_update items stay local
+    if (next.pageId.length > 0) {
+        next.createState = "synced";
+        next.syncStatus = "synced";
+        next.manualRetryOnly = false;
+        next.lastError = "";
+        var hasNote = next.description.length > 0 || next.confidence.length > 0;
+        next.annotationLocalOnly = Boolean(next.annotationLocalOnly || hasNote);
+    } else {
+        if (next.createState !== "pending" && next.createState !== "uncertain") {
+            next.createState = "pending";
+        }
+        if (next.createState === "uncertain" && !next.attemptedDatabaseId && next.databaseId) {
+            next.attemptedDatabaseId = extractDatabaseId(next.databaseId) || next.databaseId;
+        }
+        if (next.syncStatus !== "pending_create" && next.syncStatus !== "error") {
+            next.syncStatus = "pending_create";
+        }
+        next.annotationLocalOnly = false;
+    }
+    return next;
+}
+
+function normalizeQueue(queue) {
+    var list = Array.isArray(queue) ? queue : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+        var norm = normalizeQueueItem(list[i]);
+        if (norm) out.push(norm);
+    }
+    return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED, MAX_LOCAL_ANNOTATED);
+}
+
+// Write-ahead transition before POST /pages leaves: guarantees crash or ambiguous failure triggers reconciliation
+function markCreateAttemptStarted(queue, id, databaseId) {
+    var list = Array.isArray(queue) ? queue : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+        var item = list[i];
+        if (!item) continue;
+        if (item.id === id && !item.pageId) {
+            var next = cloneItem(item);
+            if (!normalizeClientSessionId(next.clientSessionId)) {
+                next.clientSessionId = generateClientSessionId();
+            }
+            var targetDb = databaseId || next.databaseId || "";
+            next.attemptedDatabaseId = extractDatabaseId(targetDb) || String(targetDb).trim();
+            next.createState = "uncertain";
+            next.lastError = "";
+            out.push(next);
+        } else {
+            out.push(item);
+        }
+    }
+    return out;
+}
+
 function applyAnnotation(queue, id, description, confidence) {
     var list = Array.isArray(queue) ? queue : [];
     var out = [];
@@ -497,18 +909,31 @@ function applyAnnotation(queue, id, description, confidence) {
         if (!item) continue;
         if (item.id === id) {
             var next = cloneItem(item);
-            next.description = String(description || "").trim();
+            next.description = String(description || "").trim().slice(0, 2000);
             next.confidence = String(confidence || "").trim();
             next.annotated = true;
-            next.manualRetryOnly = false;
-            next.lastError = "";
-            next.syncStatus = next.pageId ? "pending_update" : "pending_create";
+            // Once a Notion page exists, annotations are kept strictly local (never PATCH /pages/{id})
+            if (next.pageId || next.createState === "synced") {
+                next.createState = "synced";
+                next.syncStatus = "synced";
+                next.annotationLocalOnly = true;
+                next.manualRetryOnly = false;
+                next.lastError = "";
+            } else {
+                next.annotationLocalOnly = false;
+                next.manualRetryOnly = false;
+                next.lastError = "";
+                next.syncStatus = "pending_create";
+                if (next.createState !== "uncertain") {
+                    next.createState = "pending";
+                }
+            }
             out.push(next);
         } else {
             out.push(item);
         }
     }
-    return out;
+    return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED, MAX_LOCAL_ANNOTATED);
 }
 
 function dismissItem(queue, id) {
@@ -540,17 +965,22 @@ function removeItem(queue, id) {
     return out;
 }
 
-function pruneSyncedUnannotated(queue, maxSynced) {
+function pruneSyncedUnannotated(queue, maxSynced, maxLocalAnnotated) {
     var list = Array.isArray(queue) ? queue : [];
-    var limit = (typeof maxSynced === "number" && maxSynced >= 0) ? Math.floor(maxSynced) : MAX_SYNCED_UNANNOTATED;
+    var unannotatedLimit = (typeof maxSynced === "number" && maxSynced >= 0) ? Math.floor(maxSynced) : MAX_SYNCED_UNANNOTATED;
+    var localLimit = (typeof maxLocalAnnotated === "number" && maxLocalAnnotated >= 0) ? Math.floor(maxLocalAnnotated) : MAX_LOCAL_ANNOTATED;
     var out = [];
-    var syncedCount = 0;
+    var syncedUnannotatedCount = 0;
+    var localAnnotatedCount = 0;
     for (var i = 0; i < list.length; i++) {
         var item = list[i];
         if (!item) continue;
         if (item.syncStatus === "synced" && !item.annotated) {
-            if (syncedCount >= limit) continue;
-            syncedCount++;
+            if (syncedUnannotatedCount >= unannotatedLimit) continue;
+            syncedUnannotatedCount++;
+        } else if (item.syncStatus === "synced" && item.annotated && item.annotationLocalOnly) {
+            if (localAnnotatedCount >= localLimit) continue;
+            localAnnotatedCount++;
         }
         out.push(item);
     }
@@ -565,33 +995,50 @@ function markSyncResult(queue, id, result) {
         if (!item) continue;
         if (item.id === id) {
             var next = cloneItem(item);
-            var hasPageId = Boolean((result && result.pageId) || next.pageId);
-            if (result && result.ok && (!result.wasCreate || hasPageId)) {
-                if (result.pageId) next.pageId = result.pageId;
+            var cleanPageId = extractDatabaseId((result && result.pageId) || next.pageId);
+            if (result && result.ok && cleanPageId) {
+                next.pageId = cleanPageId;
+                next.createState = "synced";
+                next.syncStatus = "synced";
                 next.manualRetryOnly = false;
                 next.lastError = "";
-                // If the user annotated/dismissed while a create was in flight, follow up with an update
-                var needsFollowUp = Boolean(result.wasCreate && next.annotated && (next.description.length > 0 || next.confidence.length > 0) && !result.includedAnnotation);
-                next.syncStatus = needsFollowUp ? "pending_update" : "synced";
-                if (next.syncStatus === "synced" && next.annotated) {
-                    continue; // Both synced and annotated/dismissed -> prune
+                var hasAnnotation = Boolean((next.description && next.description.length > 0) || (next.confidence && next.confidence.length > 0));
+                if (next.annotated && hasAnnotation && !result.includedAnnotation) {
+                    // User annotated while POST /pages was in flight or before reconciliation adopted an existing page.
+                    // Never issue PATCH /pages/{id}; retain the annotation locally only.
+                    next.annotationLocalOnly = true;
+                } else if (next.annotated) {
+                    continue; // Synced (with annotation included or dismissed without note) -> prune
                 }
             } else {
-                if (result && result.retainLocally) {
-                    next.annotated = false;
+                if (result && result.ok && result.wasCreate && !cleanPageId) {
+                    // Ambiguous 2xx without a valid page ID: must reconcile before any retry
+                    next.createState = "uncertain";
                     next.manualRetryOnly = true;
+                    next.syncStatus = "error";
+                    next.lastError = "Notion did not return a valid page ID — kept local to avoid duplicates.";
+                } else {
+                    if (result && result.uncertain) {
+                        next.createState = "uncertain";
+                    } else if (result && (result.definiteRejection || result.confirmedAbsent)) {
+                        next.createState = "pending";
+                        next.attemptedDatabaseId = "";
+                    }
+                    if (result && result.manualRetryOnly) {
+                        next.manualRetryOnly = true;
+                    }
+                    next.syncStatus = "error";
+                    next.lastError = (result && result.error)
+                        ? String(result.error)
+                        : "Sync failed";
                 }
-                next.syncStatus = "error";
-                next.lastError = (result && result.error)
-                    ? String(result.error)
-                    : ((result && result.ok && result.wasCreate) ? "Notion did not return a page ID" : "Sync failed");
             }
             out.push(next);
         } else {
             out.push(item);
         }
     }
-    return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED);
+    return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED, MAX_LOCAL_ANNOTATED);
 }
 
 function nextPendingItem(queue, excludeIds, databaseId, includeManualOnly) {
@@ -603,7 +1050,10 @@ function nextPendingItem(queue, excludeIds, databaseId, includeManualOnly) {
         if (!it || (excludeIds && excludeIds[it.id])) continue;
         if (!includeManualOnly && it.manualRetryOnly) continue;
         if (checkDb && (!it.databaseId || it.databaseId !== targetDb)) continue;
-        if (it.syncStatus === "pending_create" || it.syncStatus === "pending_update" || it.syncStatus === "error") {
+        if (checkDb && it.createState === "uncertain" && it.attemptedDatabaseId && it.attemptedDatabaseId !== targetDb) continue;
+        // Post-create items are never sent to Notion again (zero PATCH /pages/{id})
+        if (it.pageId || it.createState === "synced") continue;
+        if (it.syncStatus === "pending_create" || it.syncStatus === "error") {
             return it;
         }
     }
@@ -620,7 +1070,7 @@ function parseNotionError(status, responseText) {
     if (parsed && parsed.message) {
         if (status === 401) return "Invalid Notion token (" + parsed.message + ")";
         if (status === 404) return "Page or database not found — make sure you shared it with your integration";
-        return parsed.message;
+        return String(parsed.message).slice(0, 300);
     }
     if (status === 401) return "Invalid Notion integration token";
     if (status === 404) return "Page or database not found or integration not connected";
@@ -633,6 +1083,16 @@ function isTargetBound(bound, current) {
         && bound.generation === current.generation
         && String(bound.databaseId || "") === String(current.databaseId || "")
         && String(bound.token || "").trim() === String(current.token || "").trim();
+}
+
+function isSyncTargetBound(bound, current) {
+    if (!bound || !current || !current.enabled) return false;
+    var db = String(current.databaseId || "").trim();
+    var tok = String(current.token || "").trim();
+    if (!db || !tok) return false;
+    return bound.generation === current.generation
+        && String(bound.databaseId || "").trim() === db
+        && String(bound.token || "").trim() === tok;
 }
 
 function pageBelongsToDatabase(pageData, expectedDatabaseId) {
@@ -681,5 +1141,569 @@ function applyBoundedPaste(currentText, selStart, selEnd, pastedText, maxLength)
         text: cur.slice(0, s0) + clean + cur.slice(s1),
         cursorPosition: s0 + clean.length,
         inserted: clean
+    };
+}
+
+// -------------------------------------------------------------------------
+// Shared Sync Orchestration Controller (used by NotionSyncService.qml & test.js)
+// -------------------------------------------------------------------------
+function createSyncController(deps) {
+    var activeSyncAbort = null;
+    var activeSetupAbort = null;
+    var syncPendingAgain = false;
+    var syncPendingManual = false;
+    var setupRunId = 0;
+
+    function state() {
+        return deps.getState();
+    }
+
+    function targetSnapshot(runId) {
+        var s = state();
+        return {
+            runId: runId || 0,
+            enabled: Boolean(s.enabled),
+            generation: Number(s.syncGeneration || 0),
+            databaseId: String(s.databaseId || "").trim(),
+            token: String(s.token || "").trim()
+        };
+    }
+
+    function abortSyncWork() {
+        syncPendingAgain = false;
+        syncPendingManual = false;
+        if (activeSyncAbort) {
+            var fn = activeSyncAbort;
+            activeSyncAbort = null;
+            try { fn(); } catch (e) {}
+        }
+        if (state().syncInFlight) {
+            deps.setSyncInFlight(false);
+        }
+    }
+
+    function abortSetupWork(clearStatus) {
+        setupRunId += 1;
+        if (activeSetupAbort) {
+            var fn = activeSetupAbort;
+            activeSetupAbort = null;
+            try { fn(); } catch (e) {}
+        }
+        if (state().busy) {
+            deps.setBusy(false);
+            if (clearStatus) deps.setStatus("", false);
+        }
+    }
+
+    function invalidateSync(abortSetupToo) {
+        deps.bumpGeneration();
+        abortSyncWork();
+        if (abortSetupToo) {
+            abortSetupWork(true);
+        }
+    }
+
+    function findQueueItem(id) {
+        var q = state().queue || [];
+        for (var i = 0; i < q.length; i++) {
+            if (q[i] && q[i].id === id) return q[i];
+        }
+        return null;
+    }
+
+    function syncQueue(includeManualOnly) {
+        var s = state();
+        if (!s.enabled || !s.configured) return;
+        var allowManual = Boolean(includeManualOnly);
+        if (s.syncInFlight) {
+            syncPendingAgain = true;
+            if (allowManual) syncPendingManual = true;
+            return;
+        }
+
+        var bound = targetSnapshot(0);
+        var startDbId = bound.databaseId;
+        var failedThisPass = Object.create(null);
+        var schemaRefreshedThisPass = false;
+
+        function isBound() {
+            return isSyncTargetBound(bound, targetSnapshot(0));
+        }
+
+        function stopPass(allowFollowUp) {
+            activeSyncAbort = null;
+            deps.setSyncInFlight(false);
+            var nextManual = syncPendingManual;
+            syncPendingManual = false;
+            var cur = state();
+            if (allowFollowUp && syncPendingAgain && cur.enabled && cur.configured) {
+                syncPendingAgain = false;
+                deps.scheduleNext(function() { syncQueue(nextManual); });
+            } else {
+                syncPendingAgain = false;
+            }
+        }
+
+        function sendCreate(item) {
+            if (!isBound()) {
+                stopPass(false);
+                return;
+            }
+            // Refresh item in case user edited/discarded it while schema/reconcile was running
+            var latest = findQueueItem(item.id);
+            if (!latest || latest.pageId || latest.createState === "synced" || latest.databaseId !== startDbId) {
+                step();
+                return;
+            }
+            var normStartDb = extractDatabaseId(startDbId) || startDbId;
+            if (latest.attemptedDatabaseId) {
+                var normAttempted = extractDatabaseId(latest.attemptedDatabaseId) || latest.attemptedDatabaseId;
+                if (normAttempted !== normStartDb) {
+                    failedThisPass[latest.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, latest.id, {
+                        ok: false,
+                        uncertain: true,
+                        manualRetryOnly: true,
+                        error: "Uncertain session was attempted against a different Notion database — kept local to avoid cross-database duplicates."
+                    }));
+                    step();
+                    return;
+                }
+            }
+            var cur = state();
+            var syncIdCol = resolveSyncIdColumn(cur.schema);
+            if (!syncIdCol) {
+                if (!schemaRefreshedThisPass) {
+                    schemaRefreshedThisPass = true;
+                    activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                        activeSyncAbort = null;
+                        if (!isBound()) return;
+                        if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                            deps.applySchema(sRes.data);
+                            sendCreate(latest);
+                            return;
+                        }
+                        failedThisPass[latest.id] = true;
+                        deps.setQueue(markSyncResult(state().queue, latest.id, {
+                            ok: false,
+                            definiteRejection: !(sRes && sRes.uncertain),
+                            error: (sRes && sRes.error) ? sRes.error : "Could not reach Notion database"
+                        }));
+                        stopPass(false);
+                    });
+                    return;
+                }
+                // Never silently omit Sync ID or implicitly PATCH database schema; require explicit Setup Database
+                failedThisPass[latest.id] = true;
+                deps.setQueue(markSyncResult(state().queue, latest.id, {
+                    ok: false,
+                    definiteRejection: true,
+                    manualRetryOnly: true,
+                    error: "Sync ID column is missing in Notion — click Setup Database to add it before syncing."
+                }));
+                stopPass(false);
+                return;
+            }
+            var hadAnnotation = Boolean((latest.description && latest.description.length > 0)
+                || (latest.confidence && latest.confidence.length > 0));
+            // Write-ahead mark as uncertain with attemptedDatabaseId BEFORE POST /pages leaves the process
+            deps.setQueue(markCreateAttemptStarted(state().queue, latest.id, startDbId));
+            var prepared = findQueueItem(latest.id) || latest;
+            cur = state();
+            var createPayload = buildCreatePagePayload(startDbId, prepared, cur.schema, cur.columnNames);
+
+            activeSyncAbort = deps.request("POST", "/pages", createPayload, bound.token, function(res) {
+                activeSyncAbort = null;
+                if (!isBound()) {
+                    // Consent revoked or target changed while in flight: never mutate state or continue
+                    return;
+                }
+                if (res && res.ok) {
+                    var resPageId = extractDatabaseId(res.data && res.data.id);
+                    deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                        ok: true,
+                        pageId: resPageId,
+                        wasCreate: true,
+                        includedAnnotation: hadAnnotation
+                    }));
+                    step();
+                    return;
+                }
+                var status = res ? Number(res.status || 0) : 0;
+                var uncertain = res ? Boolean(res.uncertain) : true;
+                var err = (res && res.error) ? String(res.error) : "Sync failed";
+
+                // Definite 400 rejection (schema changed in Notion): refresh schema once and safely retry
+                if (!uncertain && status === 400 && !schemaRefreshedThisPass) {
+                    schemaRefreshedThisPass = true;
+                    activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                        activeSyncAbort = null;
+                        if (!isBound()) return;
+                        if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                            deps.applySchema(sRes.data);
+                            deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                                ok: false,
+                                definiteRejection: true,
+                                error: err
+                            }));
+                            step();
+                            return;
+                        }
+                        failedThisPass[prepared.id] = true;
+                        deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                            ok: false,
+                            definiteRejection: true,
+                            error: err
+                        }));
+                        stopPass(false);
+                    });
+                    return;
+                }
+
+                failedThisPass[prepared.id] = true;
+                deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                    ok: false,
+                    uncertain: uncertain,
+                    definiteRejection: !uncertain,
+                    error: uncertain
+                        ? (err + " — will verify in Notion before retrying.")
+                        : err
+                }));
+                if (uncertain || status === 0 || status === 401 || status === 403 || status === 404 || status === 429) {
+                    stopPass(false);
+                    return;
+                }
+                step();
+            });
+        }
+
+        function reconcileUncertain(item) {
+            if (!isBound()) {
+                stopPass(false);
+                return;
+            }
+            var normStartDb = extractDatabaseId(startDbId) || startDbId;
+            var normAttemptedDb = extractDatabaseId(item.attemptedDatabaseId || item.databaseId)
+                || String(item.attemptedDatabaseId || item.databaseId || "").trim();
+            if (!normAttemptedDb || normAttemptedDb !== normStartDb) {
+                failedThisPass[item.id] = true;
+                deps.setQueue(markSyncResult(state().queue, item.id, {
+                    ok: false,
+                    uncertain: true,
+                    manualRetryOnly: true,
+                    error: "Uncertain session was attempted against a different Notion database — kept local to avoid cross-database duplicates."
+                }));
+                step();
+                return;
+            }
+            var cur = state();
+            var syncIdCol = resolveSyncIdColumn(cur.schema);
+
+            function runQueryWithColumn(colName) {
+                if (!isBound()) {
+                    stopPass(false);
+                    return;
+                }
+                if (!colName) {
+                    failedThisPass[item.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, item.id, {
+                        ok: false,
+                        uncertain: true,
+                        manualRetryOnly: true,
+                        error: "Cannot verify if this session was already created because the Sync ID column is unavailable in Notion. Check Notion, run Setup Database, or discard."
+                    }));
+                    step();
+                    return;
+                }
+                var queryBody = buildReconcileQueryPayload(colName, item.clientSessionId);
+                if (!queryBody) {
+                    failedThisPass[item.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, item.id, {
+                        ok: false,
+                        uncertain: true,
+                        manualRetryOnly: true,
+                        error: "Session is missing a valid Sync ID — kept local to avoid duplicates."
+                    }));
+                    step();
+                    return;
+                }
+
+                activeSyncAbort = deps.request("POST", "/databases/" + startDbId + "/query", queryBody, bound.token, function(qRes) {
+                    activeSyncAbort = null;
+                    if (!isBound()) return;
+                    var verdict = evaluateReconcileResponse(qRes, startDbId, item.clientSessionId, colName);
+                    if (verdict.outcome === "found") {
+                        // Already committed in Notion: adopt pageId, mark synced, NEVER call POST /pages
+                        deps.setQueue(markSyncResult(state().queue, item.id, {
+                            ok: true,
+                            pageId: verdict.pageId,
+                            wasCreate: true,
+                            includedAnnotation: false
+                        }));
+                        step();
+                        return;
+                    }
+                    if (verdict.outcome === "absent") {
+                        // Confirmed absent with a valid, non-truncated 200 response -> safe to create
+                        sendCreate(item);
+                        return;
+                    }
+                    // Inconclusive / failed reconciliation -> do NOT blindly retry POST /pages
+                    failedThisPass[item.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, item.id, {
+                        ok: false,
+                        uncertain: true,
+                        manualRetryOnly: true,
+                        error: "Could not verify whether session was already created in Notion (" + verdict.error + ") — kept local to avoid duplicates."
+                    }));
+                    stopPass(false);
+                });
+            }
+
+            // If schema doesn't yet know Sync ID, inspect database schema once before concluding unavailable
+            if (!syncIdCol && !schemaRefreshedThisPass) {
+                schemaRefreshedThisPass = true;
+                activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                    activeSyncAbort = null;
+                    if (!isBound()) return;
+                    if (!sRes || !sRes.ok || !sRes.data || sRes.data.archived || sRes.data.in_trash) {
+                        failedThisPass[item.id] = true;
+                        deps.setQueue(markSyncResult(state().queue, item.id, {
+                            ok: false,
+                            uncertain: true,
+                            manualRetryOnly: true,
+                            error: "Could not inspect Notion database to verify uncertain session (" + ((sRes && sRes.error) || "database unavailable") + ") — kept local to avoid duplicates."
+                        }));
+                        stopPass(false);
+                        return;
+                    }
+                    var inspected = deps.applySchema(sRes.data);
+                    runQueryWithColumn(resolveSyncIdColumn(inspected));
+                });
+                return;
+            }
+            runQueryWithColumn(syncIdCol);
+        }
+
+        function step() {
+            if (!isBound()) {
+                stopPass(false);
+                return;
+            }
+            var item = nextPendingItem(state().queue, failedThisPass, startDbId, allowManual);
+            if (!item) {
+                stopPass(true);
+                return;
+            }
+            deps.setSyncInFlight(true);
+
+            // Uncertain create MUST reconcile before any retry of POST /pages
+            if (item.createState === "uncertain") {
+                reconcileUncertain(item);
+                return;
+            }
+
+            // If schema hasn't been inspected yet for this DB, inspect once before creating so Sync ID is accurate
+            if (!state().schema && !schemaRefreshedThisPass) {
+                schemaRefreshedThisPass = true;
+                activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                    activeSyncAbort = null;
+                    if (!isBound()) return;
+                    if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                        deps.applySchema(sRes.data);
+                        sendCreate(item);
+                        return;
+                    }
+                    failedThisPass[item.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, item.id, {
+                        ok: false,
+                        definiteRejection: !(sRes && sRes.uncertain),
+                        error: (sRes && sRes.error) ? sRes.error : "Could not reach Notion database"
+                    }));
+                    stopPass(false);
+                });
+                return;
+            }
+
+            sendCreate(item);
+        }
+
+        step();
+    }
+
+    function testConnection() {
+        var s = state();
+        if (s.busy) return;
+        if (!String(s.token || "").trim()) {
+            deps.setStatus("Paste your Notion integration token first.", true);
+            return;
+        }
+        if (!String(s.databaseId || "").trim()) {
+            deps.setStatus("Invalid page or database link/ID.", true);
+            return;
+        }
+        var bound = targetSnapshot(++setupRunId);
+        function isBound() {
+            return isTargetBound(bound, targetSnapshot(setupRunId));
+        }
+        deps.setBusy(true);
+        deps.setStatus("Checking connection…", false);
+        activeSetupAbort = deps.request("GET", "/databases/" + bound.databaseId, null, bound.token, function(res) {
+            activeSetupAbort = null;
+            if (!isBound()) return;
+            if (!res || !res.ok) {
+                if (res && isPageNotDatabaseError(res.status, res.data, res.error)) {
+                    activeSetupAbort = deps.request("GET", "/pages/" + bound.databaseId, null, bound.token, function(pRes) {
+                        activeSetupAbort = null;
+                        if (!isBound()) return;
+                        deps.setBusy(false);
+                        if (!pRes || !pRes.ok) {
+                            deps.setStatus((pRes && pRes.error) || "Failed to inspect Notion page", true);
+                            return;
+                        }
+                        if (pRes.data && (pRes.data.archived || pRes.data.in_trash)) {
+                            deps.setStatus("This page is in Notion's Trash — restore it or paste an active page link.", true);
+                            return;
+                        }
+                        deps.setStatus("Connected to page — click Setup Database to create \"Study Tracker\" inside it.", false);
+                    });
+                    return;
+                }
+                deps.setBusy(false);
+                deps.setStatus((res && res.error) || "Connection check failed", true);
+                return;
+            }
+            deps.setBusy(false);
+            if (res.data && (res.data.archived || res.data.in_trash)) {
+                deps.setStatus("This database is in Notion's Trash. Click Setup Database to create a new one, or paste a page link.", true);
+                return;
+            }
+            var inspected = deps.applySchema(res.data);
+            if (inspected.mismatches.length > 0) {
+                deps.setStatus("Connected to \"" + inspected.dbTitle + "\" — type mismatch: " + inspected.mismatches.join(", "), true);
+            } else if (inspected.hasMissing) {
+                deps.setStatus("Connected to \"" + inspected.dbTitle + "\" — missing: " + inspected.missingNames.join(", ") + ". Click Setup Database.", false);
+            } else {
+                deps.setStatus(
+                    "Connected to \"" + inspected.dbTitle + "\" — all columns ready."
+                        + (state().enabled ? "" : " Turn on Notion Sync above to start logging."),
+                    false
+                );
+            }
+        });
+    }
+
+    function setupColumns(seedTags, tagColorFn) {
+        var s = state();
+        if (s.busy) return;
+        if (!s.configured) {
+            deps.setStatus("Enter token and page or database link first.", true);
+            return;
+        }
+        var bound = targetSnapshot(++setupRunId);
+        var boundColumns = Object.assign({}, s.columnNames);
+        function isBound() {
+            return isTargetBound(bound, targetSnapshot(setupRunId));
+        }
+
+        function createDatabaseInPage(parentPageId, isReplacement) {
+            if (!isBound()) return;
+            deps.setStatus("Creating \"Study Tracker\" database in page…", false);
+            var createBody = buildCreateDatabasePayload(parentPageId, boundColumns, seedTags, tagColorFn);
+            activeSetupAbort = deps.request("POST", "/databases", createBody, bound.token, function(cRes) {
+                activeSetupAbort = null;
+                if (!isBound()) return;
+                deps.setBusy(false);
+                if (!cRes || !cRes.ok || !cRes.data || !cRes.data.id) {
+                    deps.setStatus((cRes && cRes.error) || "Failed to create database", true);
+                    return;
+                }
+                var newDbId = extractDatabaseId(cRes.data.id) || String(cRes.data.id);
+                // Require fresh sync consent before logging to a newly created or replacement database
+                deps.switchToCreatedDatabase(newDbId, cRes.data.url || newDbId);
+                var created = deps.applySchema(cRes.data);
+                deps.setStatus(
+                    (isReplacement ? "Created replacement \"" : "Created \"")
+                        + created.dbTitle + "\" database with all columns! Turn on Notion Sync above to start logging.",
+                    false
+                );
+                if (deps.onSetupSucceeded) deps.onSetupSucceeded();
+                // Best-effort onboarding tip right below the inline database
+                deps.request("PATCH", "/blocks/" + parentPageId + "/children", buildTipCalloutPayload(), bound.token, function() {});
+            });
+        }
+
+        deps.setBusy(true);
+        deps.setStatus("Inspecting Notion target…", false);
+        activeSetupAbort = deps.request("GET", "/databases/" + bound.databaseId, null, bound.token, function(res) {
+            activeSetupAbort = null;
+            if (!isBound()) return;
+            if (!res || !res.ok) {
+                if (res && isPageNotDatabaseError(res.status, res.data, res.error)) {
+                    createDatabaseInPage(bound.databaseId, false);
+                    return;
+                }
+                deps.setBusy(false);
+                deps.setStatus((res && res.error) || "Failed to inspect Notion target", true);
+                return;
+            }
+            if (res.data && (res.data.archived || res.data.in_trash)) {
+                var parentPageId = (res.data.parent && res.data.parent.type === "page_id")
+                    ? extractDatabaseId(res.data.parent.page_id)
+                    : "";
+                if (parentPageId) {
+                    createDatabaseInPage(parentPageId, true);
+                } else {
+                    deps.setBusy(false);
+                    deps.setStatus("This database is in Notion's Trash — paste a Notion page link and click Setup Database.", true);
+                }
+                return;
+            }
+            var inspected = deps.applySchema(res.data);
+            if (!inspected.hasMissing) {
+                deps.setBusy(false);
+                if (inspected.mismatches.length > 0) {
+                    deps.setStatus("Connected to \"" + inspected.dbTitle + "\" — type mismatch: " + inspected.mismatches.join(", "), true);
+                    return;
+                }
+                deps.setStatus(
+                    "All columns already exist in \"" + inspected.dbTitle + "\"."
+                        + (state().enabled ? "" : " Turn on Notion Sync above to start logging."),
+                    false
+                );
+                if (deps.onSetupSucceeded) deps.onSetupSucceeded();
+                return;
+            }
+            deps.setStatus("Adding " + inspected.missingNames.join(", ") + "…", false);
+            activeSetupAbort = deps.request("PATCH", "/databases/" + bound.databaseId, { properties: inspected.missingPatch }, bound.token, function(pRes) {
+                activeSetupAbort = null;
+                if (!isBound()) return;
+                deps.setBusy(false);
+                if (!pRes || !pRes.ok) {
+                    deps.setStatus((pRes && pRes.error) || "Failed to update database columns", true);
+                    return;
+                }
+                var after = deps.applySchema(pRes.data);
+                if (after.mismatches.length > 0) {
+                    deps.setStatus("Added " + inspected.missingNames.length + " column(s), but type mismatch remains: " + after.mismatches.join(", "), true);
+                    return;
+                }
+                deps.setStatus(
+                    "Ready! Added " + inspected.missingNames.length + " column(s) to \"" + after.dbTitle + "\"."
+                        + (state().enabled ? "" : " Turn on Notion Sync above to start logging."),
+                    false
+                );
+                if (deps.onSetupSucceeded) deps.onSetupSucceeded();
+            });
+        });
+    }
+
+    return {
+        syncQueue: syncQueue,
+        testConnection: testConnection,
+        setupColumns: setupColumns,
+        invalidateSync: invalidateSync,
+        abortSyncWork: abortSyncWork,
+        abortSetupWork: abortSetupWork
     };
 }
