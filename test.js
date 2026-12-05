@@ -408,7 +408,8 @@ try {
 // =========================================================================
 
 // Helper: creates a shared sync service harness simulating multi-monitor widgets
-function createSharedHarness(initialState) {
+function createSharedHarness(initialState, options) {
+    const opts = options || {};
     const st = Object.assign({
         enabled: true,
         token: "ntn_secret_token",
@@ -425,6 +426,18 @@ function createSharedHarness(initialState) {
 
     const requests = [];
     const scheduled = [];
+    const diskWrites = [];
+    let watchdogActive = null;
+
+    const saver = opts.deferSaves
+        ? Notion.createSerializedSaveQueue({
+            isReady: () => opts.storageReady !== false,
+            writeText: (text) => { diskWrites.push(text); },
+            startWatchdog: (seq, onTimeout) => { watchdogActive = { seq, onTimeout }; },
+            stopWatchdog: () => { watchdogActive = null; },
+            scheduleNext: (fn) => { scheduled.push(fn); }
+        })
+        : null;
 
     const controller = Notion.createSyncController({
         getState: () => Object.assign({}, st, {
@@ -434,7 +447,21 @@ function createSharedHarness(initialState) {
         setBusy: (v) => { st.busy = Boolean(v); },
         setSyncInFlight: (v) => { st.syncInFlight = Boolean(v); },
         setStatus: (msg, isErr) => { st.statusMessage = msg; st.statusIsError = Boolean(isErr); },
-        setQueue: (q) => { st.queue = q; },
+        setQueue: (q) => {
+            st.queue = q;
+            if (saver) saver.enqueue(JSON.stringify({ queue: q }, null, 2));
+        },
+        setQueueMemoryOnly: (q) => {
+            st.queue = q;
+        },
+        saveQueueConfirmed: (q, cb) => {
+            st.queue = q;
+            if (saver) {
+                saver.enqueue(JSON.stringify({ queue: q }, null, 2), cb);
+            } else {
+                cb(true, "");
+            }
+        },
         applySchema: (dbData) => {
             const inspected = Notion.inspectDatabaseSchema(dbData, st.columnNames, st.schema);
             st.schema = inspected;
@@ -491,6 +518,9 @@ function createSharedHarness(initialState) {
         st,
         requests,
         scheduled,
+        diskWrites,
+        saver,
+        getWatchdog: () => watchdogActive,
         controller,
         monitorA: makeMonitorProxy(),
         monitorB: makeMonitorProxy()
@@ -835,6 +865,120 @@ function createSharedHarness(initialState) {
     assert.strictEqual(hRace.st.queue[0].annotationLocalOnly, true);
     assert.strictEqual(hRace.st.queue[0].description, "In-flight note");
     assert.strictEqual(hRace.requests.length, 1, "in-flight annotation does NOT trigger PATCH /pages/{id}");
+}
+
+// --- SCENARIO 6: Confirmed Write-Ahead Persistence Before POST /pages ---
+{
+    // 6A: POST /pages is NOT called while write-ahead save is pending; IS called only after save confirms ok === true
+    const h = createSharedHarness(null, { deferSaves: true });
+    const item = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    h.st.queue = [item];
+
+    h.monitorA.syncQueue(false);
+    assert.strictEqual(h.diskWrites.length, 1, "write-ahead disk write started");
+    const persistedBeforePost = JSON.parse(h.diskWrites[0]).queue[0];
+    assert.strictEqual(persistedBeforePost.createState, "uncertain");
+    assert.strictEqual(persistedBeforePost.attemptedDatabaseId, authDb);
+    assert.strictEqual(persistedBeforePost.clientSessionId, item.clientSessionId);
+    assert.strictEqual(h.requests.length, 0, "POST /pages MUST NOT fire before disk save confirms");
+    assert.strictEqual(h.st.syncInFlight, true);
+
+    // Confirm disk write -> NOW POST /pages is dispatched
+    h.saver.onWriteSucceeded();
+    assert.strictEqual(h.requests.length, 1, "POST /pages fires once write-ahead save confirms ok === true");
+    assert.strictEqual(h.requests[0].method, "POST");
+    assert.strictEqual(h.requests[0].path, "/pages");
+    h.requests[0].cb({ ok: true, status: 200, data: { id: "55555555-6666-4777-8888-999999999999" }, error: "", oversized: false, uncertain: false });
+    assert.strictEqual(h.st.queue[0].syncStatus, "synced");
+
+    // 6B: Write-ahead save failure (ok === false) aborts before POST /pages, reverts to pending, releases sync lock
+    const hFail = createSharedHarness(null, { deferSaves: true });
+    const itemFail = Notion.createQueueItem(25 * 60, todayMidday, "Physics", "pomodoro", authDb);
+    hFail.st.queue = [itemFail];
+    hFail.monitorA.syncQueue(false);
+    assert.strictEqual(hFail.diskWrites.length, 1);
+    assert.strictEqual(hFail.requests.length, 0);
+    hFail.saver.onWriteFailed("ENOSPC");
+    assert.strictEqual(hFail.requests.length, 0, "save failure issues ZERO HTTP requests");
+    assert.strictEqual(hFail.st.queue[0].createState, "pending", "unpersisted uncertain transition reverted to pending");
+    assert.strictEqual(hFail.st.queue[0].attemptedDatabaseId, "", "attemptedDatabaseId cleared since POST /pages was never sent");
+    assert.strictEqual(hFail.st.queue[0].syncStatus, "error");
+    assert.ok(hFail.st.queue[0].lastError.includes("Could not save local sync state"));
+    assert.strictEqual(hFail.st.syncInFlight, false, "sync lock released cleanly on save failure");
+
+    // Also verify watchdog timeout releases lock cleanly without issuing POST /pages
+    const hWd = createSharedHarness(null, { deferSaves: true });
+    const itemWd = Notion.createQueueItem(25 * 60, todayMidday, "Coding", "pomodoro", authDb);
+    hWd.st.queue = [itemWd];
+    hWd.monitorA.syncQueue(false);
+    assert.ok(hWd.getWatchdog(), "save watchdog armed");
+    hWd.getWatchdog().onTimeout();
+    assert.strictEqual(hWd.requests.length, 0, "watchdog timeout never calls POST /pages");
+    assert.strictEqual(hWd.st.queue[0].createState, "pending");
+    assert.strictEqual(hWd.st.queue[0].attemptedDatabaseId, "");
+    assert.strictEqual(hWd.st.syncInFlight, false, "sync lock released cleanly on save watchdog timeout");
+
+    // 6C: Consent revocation OR DB switch while write-ahead save is in flight prevents POST /pages even after ok === true
+    const hRevoke = createSharedHarness(null, { deferSaves: true });
+    const itemRevoke = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    hRevoke.st.queue = [itemRevoke];
+    hRevoke.monitorA.syncQueue(false);
+    assert.strictEqual(hRevoke.diskWrites.length, 1);
+    assert.strictEqual(hRevoke.requests.length, 0);
+    hRevoke.monitorB.setConsent(false);
+    assert.strictEqual(hRevoke.st.syncInFlight, false);
+    hRevoke.saver.onWriteSucceeded();
+    assert.strictEqual(hRevoke.requests.length, 0, "revoking consent mid-save blocks POST /pages after save confirms");
+
+    const hSwitch = createSharedHarness(null, { deferSaves: true });
+    const itemSwitch = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    hSwitch.st.queue = [itemSwitch];
+    hSwitch.monitorA.syncQueue(false);
+    hSwitch.monitorB.switchDatabase(otherDb);
+    hSwitch.saver.onWriteSucceeded();
+    assert.strictEqual(hSwitch.requests.length, 0, "switching DB mid-save blocks POST /pages after save confirms");
+
+    // 6D: Overlapping queue saves NEVER let an earlier save completion prematurely trigger POST /pages
+    const hOverlap = createSharedHarness(null, { deferSaves: true });
+    const itemOverlap = Notion.createQueueItem(25 * 60, todayMidday, "Reading", "pomodoro", authDb);
+    hOverlap.st.queue = [itemOverlap];
+    // Earlier save A (e.g. from enqueueSession writing createState: "pending") is still in flight
+    hOverlap.saver.enqueue(JSON.stringify({ queue: hOverlap.st.queue }, null, 2));
+    assert.strictEqual(hOverlap.diskWrites.length, 1);
+    assert.strictEqual(JSON.parse(hOverlap.diskWrites[0]).queue[0].createState, "pending");
+
+    // Now syncQueue starts write-ahead save B (createState: "uncertain") while save A is still in flight
+    hOverlap.monitorA.syncQueue(false);
+    assert.strictEqual(hOverlap.diskWrites.length, 1, "save B waits for save A to finish (serialized)");
+    assert.strictEqual(hOverlap.requests.length, 0);
+
+    // Save A completes -> MUST NOT trigger POST /pages; instead starts save B
+    hOverlap.saver.onWriteSucceeded();
+    assert.strictEqual(hOverlap.requests.length, 0, "earlier save A completion MUST NOT prematurely trigger POST /pages");
+    assert.strictEqual(hOverlap.diskWrites.length, 2, "save B starts only after save A finishes");
+    assert.strictEqual(JSON.parse(hOverlap.diskWrites[1]).queue[0].createState, "uncertain");
+    assert.strictEqual(JSON.parse(hOverlap.diskWrites[1]).queue[0].attemptedDatabaseId, authDb);
+
+    // Save B completes -> NOW POST /pages is safely dispatched
+    hOverlap.saver.onWriteSucceeded();
+    assert.strictEqual(hOverlap.requests.length, 1, "POST /pages fires only after write-ahead save B confirms");
+    assert.strictEqual(hOverlap.requests[0].method, "POST");
+    assert.strictEqual(hOverlap.requests[0].path, "/pages");
+
+    // 6E: Identical-text edge case (Quickshell FileView skips identical writes): confirms asynchronously without wedging
+    const hIdent = createSharedHarness(null, { deferSaves: true });
+    const itemIdent = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb);
+    itemIdent.createState = "uncertain";
+    itemIdent.attemptedDatabaseId = authDb;
+    hIdent.st.queue = [itemIdent];
+    // Simulate that this exact JSON is already confirmed on disk
+    hIdent.saver.markLoadedText(JSON.stringify({ queue: hIdent.st.queue }, null, 2));
+    let identConfirmed = false;
+    hIdent.saver.enqueue(JSON.stringify({ queue: hIdent.st.queue }, null, 2), (ok) => { identConfirmed = ok; });
+    assert.strictEqual(hIdent.diskWrites.length, 0, "identical text avoids no-op FileView.setText");
+    assert.strictEqual(hIdent.scheduled.length, 1);
+    hIdent.scheduled.shift()();
+    assert.strictEqual(identConfirmed, true, "identical already-confirmed text confirms asynchronously");
 }
 
 // =========================================================================

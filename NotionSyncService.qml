@@ -33,6 +33,7 @@ Singleton {
     property int activeWidgetCount: 0
     property bool _storageInitialized: false
     property var _controller: null
+    property var _queueSaver: null
     property var _recoveredSessionKeys: ({})
     property var _pendingRecoveredSessions: []
     property var _legacyQueueToMigrate: null
@@ -216,6 +217,7 @@ Singleton {
                     service._queueFileWasEmpty = true
                 }
                 service.queueReady = true
+                service._ensureQueueSaver().markLoadedText(content || "")
                 service._applyPendingLegacyMigration()
                 service._onStorageReady()
             } catch (e) {
@@ -232,8 +234,30 @@ Singleton {
             service.queue = []
             service._queueFileWasEmpty = true
             service.queueReady = true
+            service._ensureQueueSaver().markLoadedText(null)
             service._applyPendingLegacyMigration()
             service._onStorageReady()
+        }
+        onSaved: {
+            service._ensureQueueSaver().onWriteSucceeded()
+        }
+        onSaveFailed: function(error) {
+            console.warn("StudyTracker: notion-queue.json save failed with error:", error)
+            service._ensureQueueSaver().onWriteFailed("disk write error " + error)
+        }
+    }
+
+    Timer {
+        id: queueSaveWatchdog
+        interval: 5000
+        repeat: false
+        property int pendingSeq: 0
+        property var onTimeoutCb: null
+        onTriggered: {
+            const cb = queueSaveWatchdog.onTimeoutCb
+            queueSaveWatchdog.onTimeoutCb = null
+            queueSaveWatchdog.pendingSeq = 0
+            if (typeof cb === "function") cb()
         }
     }
 
@@ -591,6 +615,13 @@ Singleton {
                 service.queue = nextQueue
                 service._saveQueueToDisk()
             },
+            setQueueMemoryOnly: function(nextQueue) {
+                service.queue = nextQueue
+            },
+            saveQueueConfirmed: function(nextQueue, cb) {
+                service.queue = nextQueue
+                service._saveQueueToDisk(cb)
+            },
             applySchema: function(dbData) {
                 return service._applyInspectedSchema(dbData)
             },
@@ -656,9 +687,46 @@ Singleton {
         notionConfigFile.setText(JSON.stringify(payload, null, 2))
     }
 
-    function _saveQueueToDisk() {
-        if (!service.queueReady) return
-        notionQueueFile.setText(JSON.stringify({ queue: service.queue }, null, 2))
+    function _ensureQueueSaver() {
+        if (service._queueSaver) return service._queueSaver
+        service._queueSaver = Notion.createSerializedSaveQueue({
+            isReady: function() { return service.queueReady },
+            writeText: function(text) {
+                Qt.callLater(function() {
+                    if (!service.queueReady) {
+                        service._ensureQueueSaver().onWriteFailed("Local queue storage is not ready")
+                        return
+                    }
+                    notionQueueFile.setText(text)
+                })
+            },
+            startWatchdog: function(seq, onTimeout) {
+                queueSaveWatchdog.pendingSeq = seq
+                queueSaveWatchdog.onTimeoutCb = onTimeout
+                queueSaveWatchdog.restart()
+            },
+            stopWatchdog: function() {
+                queueSaveWatchdog.stop()
+                queueSaveWatchdog.pendingSeq = 0
+                queueSaveWatchdog.onTimeoutCb = null
+            },
+            scheduleNext: function(fn) {
+                Qt.callLater(fn)
+            }
+        })
+        return service._queueSaver
+    }
+
+    function _saveQueueToDisk(callback) {
+        const text = JSON.stringify({ queue: service.queue }, null, 2)
+        service._ensureQueueSaver().enqueue(text, callback)
+    }
+
+    Component.onDestruction: {
+        queueSaveWatchdog.stop()
+        if (service._controller) {
+            service._controller.invalidateSync(true)
+        }
     }
 
     // One-time migration from legacy data.json notionQueue into dedicated notion-queue.json

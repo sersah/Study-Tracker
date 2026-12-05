@@ -1145,6 +1145,144 @@ function applyBoundedPaste(currentText, selStart, selEnd, pastedText, maxLength)
 }
 
 // -------------------------------------------------------------------------
+// Serialized Disk Persistence Coordinator (prevents overlapping FileView races)
+// -------------------------------------------------------------------------
+function createSerializedSaveQueue(deps) {
+    var inFlight = null;
+    var queued = null;
+    var lastConfirmedText = null;
+    var seqCounter = 0;
+
+    function fireCallbacks(list, ok, err) {
+        if (!Array.isArray(list) || list.length === 0) return;
+        for (var i = 0; i < list.length; i++) {
+            var fn = list[i];
+            if (typeof fn === "function") {
+                try { fn(ok, err); } catch (e) {}
+            }
+        }
+    }
+
+    function launchNext() {
+        if (inFlight || !queued) return;
+        var nextJob = queued;
+        queued = null;
+        if (!deps.isReady()) {
+            var failCbs = nextJob.callbacks;
+            deps.scheduleNext(function() {
+                fireCallbacks(failCbs, false, "Local queue storage is not ready");
+            });
+            return;
+        }
+        // Quickshell FileView.setText() with identical content does not emit saved;
+        // if this exact serialized text is already confirmed on disk, confirm asynchronously.
+        if (lastConfirmedText !== null && nextJob.text === lastConfirmedText) {
+            var okCbs = nextJob.callbacks;
+            deps.scheduleNext(function() {
+                fireCallbacks(okCbs, true, "");
+                launchNext();
+            });
+            return;
+        }
+        var seq = ++seqCounter;
+        inFlight = {
+            seq: seq,
+            text: nextJob.text,
+            callbacks: nextJob.callbacks
+        };
+        if (typeof deps.startWatchdog === "function") {
+            deps.startWatchdog(seq, function() {
+                onWatchdogTimeout(seq);
+            });
+        }
+        deps.writeText(nextJob.text);
+    }
+
+    function markLoadedText(rawText) {
+        lastConfirmedText = (typeof rawText === "string") ? rawText : null;
+    }
+
+    function enqueue(text, callback) {
+        var str = String(text || "");
+        if (!deps.isReady()) {
+            if (typeof callback === "function") {
+                deps.scheduleNext(function() {
+                    callback(false, "Local queue storage is not ready");
+                });
+            }
+            return;
+        }
+        if (!inFlight) {
+            if (lastConfirmedText !== null && str === lastConfirmedText) {
+                if (typeof callback === "function") {
+                    deps.scheduleNext(function() {
+                        callback(true, "");
+                    });
+                }
+                return;
+            }
+            queued = {
+                text: str,
+                callbacks: (typeof callback === "function") ? [callback] : []
+            };
+            launchNext();
+            return;
+        }
+        // An earlier write is already in flight: NEVER attach this callback to it.
+        // Buffer into queued so a newer write-ahead commit waits for its own disk confirmation.
+        if (!queued) {
+            queued = {
+                text: str,
+                callbacks: (typeof callback === "function") ? [callback] : []
+            };
+        } else {
+            queued.text = str;
+            if (typeof callback === "function") {
+                queued.callbacks.push(callback);
+            }
+        }
+    }
+
+    function onWriteSucceeded() {
+        if (!inFlight) return;
+        if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
+        var finished = inFlight;
+        inFlight = null;
+        lastConfirmedText = finished.text;
+        fireCallbacks(finished.callbacks, true, "");
+        launchNext();
+    }
+
+    function onWriteFailed(errMsg) {
+        if (!inFlight) return;
+        if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
+        var finished = inFlight;
+        inFlight = null;
+        lastConfirmedText = null;
+        fireCallbacks(finished.callbacks, false, String(errMsg || "Failed to save local sync state"));
+        launchNext();
+    }
+
+    function onWatchdogTimeout(seq) {
+        if (!inFlight || inFlight.seq !== seq) return;
+        if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
+        var finished = inFlight;
+        inFlight = null;
+        lastConfirmedText = null;
+        fireCallbacks(finished.callbacks, false, "Timed out saving local sync state");
+        launchNext();
+    }
+
+    return {
+        markLoadedText: markLoadedText,
+        enqueue: enqueue,
+        onWriteSucceeded: onWriteSucceeded,
+        onWriteFailed: onWriteFailed,
+        onWatchdogTimeout: onWatchdogTimeout
+    };
+}
+
+// -------------------------------------------------------------------------
 // Shared Sync Orchestration Controller (used by NotionSyncService.qml & test.js)
 // -------------------------------------------------------------------------
 function createSyncController(deps) {
@@ -1304,76 +1442,127 @@ function createSyncController(deps) {
                 stopPass(false);
                 return;
             }
-            var hadAnnotation = Boolean((latest.description && latest.description.length > 0)
-                || (latest.confidence && latest.confidence.length > 0));
-            // Write-ahead mark as uncertain with attemptedDatabaseId BEFORE POST /pages leaves the process
-            deps.setQueue(markCreateAttemptStarted(state().queue, latest.id, startDbId));
-            var prepared = findQueueItem(latest.id) || latest;
-            cur = state();
-            var createPayload = buildCreatePagePayload(startDbId, prepared, cur.schema, cur.columnNames);
-
-            activeSyncAbort = deps.request("POST", "/pages", createPayload, bound.token, function(res) {
-                activeSyncAbort = null;
-                if (!isBound()) {
-                    // Consent revoked or target changed while in flight: never mutate state or continue
+            // Confirmed write-ahead persistence BEFORE POST /pages leaves the process:
+            // persist { clientSessionId, attemptedDatabaseId, createState: "uncertain" } to disk first.
+            var markedQueue = markCreateAttemptStarted(state().queue, latest.id, startDbId);
+            if (typeof deps.saveQueueConfirmed !== "function") {
+                failedThisPass[latest.id] = true;
+                var revertedNoBridge = markSyncResult(state().queue, latest.id, {
+                    ok: false,
+                    definiteRejection: true,
+                    error: "Could not save local sync state before creating Notion page"
+                });
+                if (typeof deps.setQueueMemoryOnly === "function") deps.setQueueMemoryOnly(revertedNoBridge);
+                else deps.setQueue(revertedNoBridge);
+                stopPass(false);
+                return;
+            }
+            var saveCancelled = false;
+            activeSyncAbort = function() {
+                saveCancelled = true;
+            };
+            deps.saveQueueConfirmed(markedQueue, function(saveOk, saveErr) {
+                if (saveCancelled || !isBound()) {
+                    // Consent revoked, destination/token changed, or teardown while waiting for disk commit
                     return;
                 }
-                if (res && res.ok) {
-                    var resPageId = extractDatabaseId(res.data && res.data.id);
-                    deps.setQueue(markSyncResult(state().queue, prepared.id, {
-                        ok: true,
-                        pageId: resPageId,
-                        wasCreate: true,
-                        includedAnnotation: hadAnnotation
-                    }));
+                activeSyncAbort = null;
+                if (!saveOk) {
+                    // Disk commit failed or timed out before any HTTP request was sent:
+                    // revert unpersisted "uncertain" transition back to "pending" (clearing attemptedDatabaseId).
+                    failedThisPass[latest.id] = true;
+                    var errText = "Could not save local sync state before creating Notion page"
+                        + (saveErr ? (" (" + String(saveErr) + ")") : "");
+                    var reverted = markSyncResult(state().queue, latest.id, {
+                        ok: false,
+                        definiteRejection: true,
+                        error: errText
+                    });
+                    if (typeof deps.setQueueMemoryOnly === "function") deps.setQueueMemoryOnly(reverted);
+                    else deps.setQueue(reverted);
+                    stopPass(false);
+                    return;
+                }
+
+                // Re-verify item & destination integrity right before dispatching POST /pages
+                var prepared = findQueueItem(latest.id);
+                if (!prepared || prepared.pageId || prepared.createState !== "uncertain" || prepared.databaseId !== startDbId) {
                     step();
                     return;
                 }
-                var status = res ? Number(res.status || 0) : 0;
-                var uncertain = res ? Boolean(res.uncertain) : true;
-                var err = (res && res.error) ? String(res.error) : "Sync failed";
+                var normPreparedAttempt = extractDatabaseId(prepared.attemptedDatabaseId) || prepared.attemptedDatabaseId;
+                if (normPreparedAttempt !== normStartDb) {
+                    stopPass(false);
+                    return;
+                }
+                var hadAnnotation = Boolean((prepared.description && prepared.description.length > 0)
+                    || (prepared.confidence && prepared.confidence.length > 0));
+                cur = state();
+                var createPayload = buildCreatePagePayload(startDbId, prepared, cur.schema, cur.columnNames);
 
-                // Definite 400 rejection (schema changed in Notion): refresh schema once and safely retry
-                if (!uncertain && status === 400 && !schemaRefreshedThisPass) {
-                    schemaRefreshedThisPass = true;
-                    activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
-                        activeSyncAbort = null;
-                        if (!isBound()) return;
-                        if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
-                            deps.applySchema(sRes.data);
+                activeSyncAbort = deps.request("POST", "/pages", createPayload, bound.token, function(res) {
+                    activeSyncAbort = null;
+                    if (!isBound()) {
+                        // Consent revoked or target changed while in flight: never mutate state or continue
+                        return;
+                    }
+                    if (res && res.ok) {
+                        var resPageId = extractDatabaseId(res.data && res.data.id);
+                        deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                            ok: true,
+                            pageId: resPageId,
+                            wasCreate: true,
+                            includedAnnotation: hadAnnotation
+                        }));
+                        step();
+                        return;
+                    }
+                    var status = res ? Number(res.status || 0) : 0;
+                    var uncertain = res ? Boolean(res.uncertain) : true;
+                    var err = (res && res.error) ? String(res.error) : "Sync failed";
+
+                    // Definite 400 rejection (schema changed in Notion): refresh schema once and safely retry
+                    if (!uncertain && status === 400 && !schemaRefreshedThisPass) {
+                        schemaRefreshedThisPass = true;
+                        activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                            activeSyncAbort = null;
+                            if (!isBound()) return;
+                            if (sRes && sRes.ok && sRes.data && !sRes.data.archived && !sRes.data.in_trash) {
+                                deps.applySchema(sRes.data);
+                                deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                                    ok: false,
+                                    definiteRejection: true,
+                                    error: err
+                                }));
+                                step();
+                                return;
+                            }
+                            failedThisPass[prepared.id] = true;
                             deps.setQueue(markSyncResult(state().queue, prepared.id, {
                                 ok: false,
                                 definiteRejection: true,
                                 error: err
                             }));
-                            step();
-                            return;
-                        }
-                        failedThisPass[prepared.id] = true;
-                        deps.setQueue(markSyncResult(state().queue, prepared.id, {
-                            ok: false,
-                            definiteRejection: true,
-                            error: err
-                        }));
-                        stopPass(false);
-                    });
-                    return;
-                }
+                            stopPass(false);
+                        });
+                        return;
+                    }
 
-                failedThisPass[prepared.id] = true;
-                deps.setQueue(markSyncResult(state().queue, prepared.id, {
-                    ok: false,
-                    uncertain: uncertain,
-                    definiteRejection: !uncertain,
-                    error: uncertain
-                        ? (err + " — will verify in Notion before retrying.")
-                        : err
-                }));
-                if (uncertain || status === 0 || status === 401 || status === 403 || status === 404 || status === 429) {
-                    stopPass(false);
-                    return;
-                }
-                step();
+                    failedThisPass[prepared.id] = true;
+                    deps.setQueue(markSyncResult(state().queue, prepared.id, {
+                        ok: false,
+                        uncertain: uncertain,
+                        definiteRejection: !uncertain,
+                        error: uncertain
+                            ? (err + " — will verify in Notion before retrying.")
+                            : err
+                    }));
+                    if (uncertain || status === 0 || status === 401 || status === 403 || status === 404 || status === 429) {
+                        stopPass(false);
+                        return;
+                    }
+                    step();
+                });
             });
         }
 
