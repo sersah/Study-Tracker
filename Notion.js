@@ -13,6 +13,7 @@ var CONNECT_TIMEOUT_SEC = 10;
 var REQUEST_TIMEOUT_SEC = 15;
 var MAX_CONFIG_FILE_BYTES = 524288;  // 512 KB cap for notion.json
 var MAX_QUEUE_FILE_BYTES = 2097152;  // 2 MB cap for notion-queue.json
+var MAX_RECONCILE_PAGES = 8;         // Hard cap on paginated reconciliation queries
 
 var COLUMN_ORDER = ["tag", "duration", "description", "confidence", "depth", "date", "syncId"];
 
@@ -170,6 +171,27 @@ function normalizeClientSessionId(id) {
     return clean;
 }
 
+// Deterministic fallback ID for legacy pendingSession crash recovery so repeated
+// power-loss restarts before data.json flushes never mint a fresh Sync ID.
+function deterministicRecoveryId(key) {
+    var s = String(key || "");
+    if (!s) return generateClientSessionId();
+    var h1 = 0x811c9dc5;
+    var h2 = 0x9e3779b9;
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ ((c + i) & 0xff), 0x85ebca6b) >>> 0;
+    }
+    var p1 = ("00000000" + h1.toString(16)).slice(-8);
+    var p2 = ("00000000" + h2.toString(16)).slice(-8);
+    var h3 = Math.imul(h1 ^ 0xa5a5a5a5, 0x01000193) >>> 0;
+    var h4 = Math.imul(h2 ^ 0x5a5a5a5a, 0x85ebca6b) >>> 0;
+    var p3 = ("00000000" + h3.toString(16)).slice(-8);
+    var p4 = ("00000000" + h4.toString(16)).slice(-8);
+    return "rec-" + p1 + "-" + p2 + "-" + p3 + "-" + p4;
+}
+
 function normalizeColumnNames(custom) {
     var res = {};
     for (var k in DEFAULT_COLUMNS) {
@@ -180,13 +202,30 @@ function normalizeColumnNames(custom) {
     return res;
 }
 
+function sanitizeRemoteText(str, maxLen) {
+    var clean = String(str === undefined || str === null ? "" : str)
+        .replace(/[\r\n]+/g, " ")
+        .replace(/[\x00-\x1f\x7f]/g, "")
+        .trim();
+    var limit = (typeof maxLen === "number" && maxLen > 0) ? Math.floor(maxLen) : 0;
+    if (limit > 0 && clean.length > limit) {
+        clean = clean.slice(0, limit);
+        var lastCode = clean.charCodeAt(clean.length - 1);
+        if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
+            clean = clean.slice(0, -1);
+        }
+        clean = clean.trim();
+    }
+    return clean;
+}
+
 function extractDbTitle(dbResponse) {
     if (!dbResponse || !Array.isArray(dbResponse.title)) return "";
     var out = "";
     for (var i = 0; i < dbResponse.title.length; i++) {
         out += (dbResponse.title[i] && dbResponse.title[i].plain_text) ? dbResponse.title[i].plain_text : "";
     }
-    return out.trim();
+    return sanitizeRemoteText(out, 120);
 }
 
 function extractRichTextPlain(propObj) {
@@ -274,7 +313,7 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
             } else {
                 descriptionIsTitle = true;
                 columns.description = { name: desiredName, id: "", exists: false, type: "", typeMatches: false };
-                missingNames.push(desiredName);
+                missingNames.push(sanitizeRemoteText(desiredName, 120) || DEFAULT_COLUMNS.description);
                 missingPatch[desiredName] = { title: {} };
             }
             continue;
@@ -306,7 +345,9 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
             };
             if (found.prop.id) propertyIds[key] = found.prop.id;
             if (!matchesType) {
-                mismatches.push(found.name + " (is " + found.prop.type + ", expected " + expectedType + ")");
+                var safeColName = sanitizeRemoteText(found.name, 120) || sanitizeRemoteText(desiredName, 120) || DEFAULT_COLUMNS[key];
+                var safePropType = sanitizeRemoteText(found.prop.type, 64) || "unknown";
+                mismatches.push(safeColName + " (is " + safePropType + ", expected " + expectedType + ")");
             }
         } else {
             columns[key] = {
@@ -316,7 +357,7 @@ function inspectDatabaseSchema(dbResponse, columnNames, prevSchema, seedTags, ta
                 type: "",
                 typeMatches: false
             };
-            missingNames.push(desiredName);
+            missingNames.push(sanitizeRemoteText(desiredName, 120) || DEFAULT_COLUMNS[key]);
             missingPatch[desiredName] = buildColumnDefinition(key, seedTags, tagColorFn, names.date);
         }
     }
@@ -429,7 +470,8 @@ function resolveSyncIdColumn(schema) {
     if (!schema || !schema.columns || !schema.columns.syncId) return "";
     var col = schema.columns.syncId;
     if (!col.exists || !col.typeMatches || col.type !== "rich_text") return "";
-    return String(col.name || "").trim();
+    var rawName = String(col.name || "");
+    return rawName.trim().length > 0 ? rawName : "";
 }
 
 function buildCreatePagePayload(databaseId, entry, schema, columnNames) {
@@ -495,45 +537,88 @@ function buildCreatePagePayload(databaseId, entry, schema, columnNames) {
     };
 }
 
-function buildReconcileQueryPayload(syncIdColName, clientSessionId) {
-    var col = String(syncIdColName || "").trim();
+function normalizeReconcileCursor(cursor) {
+    if (typeof cursor !== "string") return "";
+    var clean = cursor.trim();
+    if (clean.length === 0 || clean.length > 256) return "";
+    if (/[\x00-\x1f\x7f]/.test(clean)) return "";
+    return clean;
+}
+
+function buildReconcileQueryPayload(syncIdColName, clientSessionId, startCursor) {
+    var col = String(syncIdColName || "");
     var cleanId = normalizeClientSessionId(clientSessionId);
-    if (!col || !cleanId) return null;
-    return {
+    if (!col.trim() || !cleanId) return null;
+    var payload = {
         filter: {
             property: col,
             rich_text: { equals: cleanId }
         },
         page_size: 5
     };
+    if (startCursor !== undefined && startCursor !== null && startCursor !== "") {
+        var cleanCursor = normalizeReconcileCursor(startCursor);
+        if (!cleanCursor) return null;
+        payload.start_cursor = cleanCursor;
+    }
+    return payload;
 }
 
 function evaluateReconcileResponse(res, expectedDatabaseId, clientSessionId, syncIdColName) {
     var cleanId = normalizeClientSessionId(clientSessionId);
-    var colName = String(syncIdColName || "").trim();
+    var colName = String(syncIdColName || "");
     if (!cleanId) {
-        return { outcome: "inconclusive", pageId: "", error: "Missing session sync ID" };
+        return { outcome: "inconclusive", pageId: "", nextCursor: "", error: "Missing session sync ID" };
     }
-    if (!colName) {
-        return { outcome: "inconclusive", pageId: "", error: "Missing Sync ID column name" };
+    if (!colName.trim()) {
+        return { outcome: "inconclusive", pageId: "", nextCursor: "", error: "Missing Sync ID column name" };
     }
-    if (!res || !res.ok || res.status !== 200 || res.oversized || !res.data || !Array.isArray(res.data.results)) {
+    if (!res || !res.ok || res.status !== 200 || res.oversized
+        || !res.data || typeof res.data !== "object" || Array.isArray(res.data)
+        || !Array.isArray(res.data.results)) {
         return {
             outcome: "inconclusive",
             pageId: "",
+            nextCursor: "",
             error: (res && res.error) ? String(res.error) : "Could not verify whether session exists in Notion"
         };
     }
     if (res.data.results.length === 0) {
-        // Notion filtered queries can return an empty page with has_more: true; never conclude absent on partial results
-        if (res.data.has_more === true) {
+        if (res.data.object !== "list") {
             return {
                 outcome: "inconclusive",
                 pageId: "",
-                error: "Notion query returned incomplete paginated results"
+                nextCursor: "",
+                error: "Unexpected Notion query response format"
             };
         }
-        return { outcome: "absent", pageId: "", error: "" };
+        // Notion filtered queries can return an empty page with has_more: true; follow next_cursor or fail closed
+        if (res.data.has_more === true) {
+            var nextCursor = normalizeReconcileCursor(res.data.next_cursor);
+            if (!nextCursor) {
+                return {
+                    outcome: "inconclusive",
+                    pageId: "",
+                    nextCursor: "",
+                    error: "Notion query returned incomplete paginated results without a valid cursor"
+                };
+            }
+            return {
+                outcome: "more",
+                pageId: "",
+                nextCursor: nextCursor,
+                error: ""
+            };
+        }
+        if (res.data.has_more === false) {
+            return { outcome: "absent", pageId: "", nextCursor: "", error: "" };
+        }
+        return {
+            outcome: "inconclusive",
+            pageId: "",
+            nextCursor: "",
+            error: "Notion query response did not confirm whether more results exist"
+        };
     }
     var lastError = "Matching Notion page could not be verified in the authorized database";
     for (var i = 0; i < res.data.results.length; i++) {
@@ -547,7 +632,7 @@ function evaluateReconcileResponse(res, expectedDatabaseId, clientSessionId, syn
             lastError = "Matching Notion page returned an invalid page ID";
             continue;
         }
-        if (!page.properties || typeof page.properties !== "object"
+        if (!page.properties || typeof page.properties !== "object" || Array.isArray(page.properties)
             || !Object.prototype.hasOwnProperty.call(page.properties, colName)) {
             lastError = "Reconciliation response omitted the Sync ID property";
             continue;
@@ -557,11 +642,12 @@ function evaluateReconcileResponse(res, expectedDatabaseId, clientSessionId, syn
             lastError = "Reconciliation response did not match session sync ID";
             continue;
         }
-        return { outcome: "found", pageId: pageId, error: "" };
+        return { outcome: "found", pageId: pageId, nextCursor: "", error: "" };
     }
     return {
         outcome: "inconclusive",
         pageId: "",
+        nextCursor: "",
         error: lastError
     };
 }
@@ -673,7 +759,7 @@ function buildCurlConfig(method, path, bodyObj, token, marker) {
 function isUncertainHttpOutcome(status, curlExitCode, oversized, parseError) {
     if (oversized || parseError) return true;
     if (curlExitCode !== 0) return true;
-    if (status === 0 || status === 408 || status >= 500) return true;
+    if (status === 0 || status === 408 || status === 409 || status >= 500) return true;
     return false;
 }
 
@@ -778,7 +864,7 @@ function parseBoundedCurlOutput(rawText, marker, maxBodyBytes, abortedOversized)
     } catch (e) {}
 
     if (httpStatus >= 200 && httpStatus < 300) {
-        if (!parsed || typeof parsed !== "object") {
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             return {
                 ok: false,
                 status: httpStatus,
@@ -811,16 +897,17 @@ function parseBoundedCurlOutput(rawText, marker, maxBodyBytes, abortedOversized)
 // -------------------------------------------------------------------------
 // Queue Helpers (pure, return new arrays for clean QML property updates)
 // -------------------------------------------------------------------------
-function createQueueItem(durationSeconds, endDate, tag, mode, databaseId, clientSessionId) {
+function createQueueItem(durationSeconds, endDate, tag, mode, databaseId, clientSessionId, startUncertain) {
     var dur = Math.max(60, Math.floor(durationSeconds || 0));
     var end = (endDate instanceof Date) ? new Date(endDate.getTime()) : new Date(endDate);
     if (isNaN(end.getTime())) end = new Date();
     var start = new Date(end.getTime() - dur * 1000);
+    var uncertainStart = (startUncertain === true);
     return {
         id: "nq_" + end.getTime() + "_" + Math.floor(Math.random() * 10000),
         clientSessionId: normalizeClientSessionId(clientSessionId) || generateClientSessionId(),
         databaseId: String(databaseId || "").trim(),
-        attemptedDatabaseId: "",
+        attemptedDatabaseId: uncertainStart ? (extractDatabaseId(databaseId) || "") : "",
         tag: String(tag || "General").trim() || "General",
         mode: mode || "pomodoro",
         durationSeconds: dur,
@@ -829,7 +916,7 @@ function createQueueItem(durationSeconds, endDate, tag, mode, databaseId, client
         description: "",
         confidence: "",
         pageId: "",
-        createState: "pending",       // "pending" | "uncertain" | "synced"
+        createState: uncertainStart ? "uncertain" : "pending", // "pending" | "uncertain" | "synced"
         syncStatus: "pending_create", // "pending_create" | "synced" | "error"
         annotationLocalOnly: false,
         manualRetryOnly: false,
@@ -860,7 +947,7 @@ function normalizeQueueItem(raw) {
     next.pageId = extractDatabaseId(next.pageId) || "";
     next.annotated = Boolean(next.annotated);
     next.manualRetryOnly = Boolean(next.manualRetryOnly);
-    next.lastError = String(next.lastError || "");
+    next.lastError = sanitizeRemoteText(next.lastError, 500);
     next.createdAt = String(next.createdAt || "");
 
     // Post-create pages are never patched via Notion API; legacy pending_update items stay local
@@ -1051,7 +1138,7 @@ function markSyncResult(queue, id, result) {
                     }
                     next.syncStatus = "error";
                     next.lastError = (result && result.error)
-                        ? String(result.error)
+                        ? (sanitizeRemoteText(result.error, 500) || "Sync failed")
                         : "Sync failed";
                 }
             }
@@ -1089,10 +1176,15 @@ function parseNotionError(status, responseText) {
     try {
         if (responseText) parsed = JSON.parse(responseText);
     } catch (e) {}
-    if (parsed && parsed.message) {
-        if (status === 401) return "Invalid Notion token (" + parsed.message + ")";
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.message) {
+        var cleanMsg = sanitizeRemoteText(parsed.message, 300);
+        if (status === 401) {
+            return cleanMsg
+                ? sanitizeRemoteText("Invalid Notion token (" + cleanMsg + ")", 300)
+                : "Invalid Notion integration token";
+        }
         if (status === 404) return "Page or database not found — make sure you shared it with your integration";
-        return String(parsed.message).slice(0, 300);
+        if (cleanMsg) return cleanMsg;
     }
     if (status === 401) return "Invalid Notion integration token";
     if (status === 404) return "Page or database not found or integration not connected";
@@ -1101,8 +1193,10 @@ function parseNotionError(status, responseText) {
 
 function isTargetBound(bound, current) {
     if (!bound || !current) return false;
+    var boundTargetGen = (bound.targetGeneration !== undefined) ? bound.targetGeneration : bound.generation;
+    var currentTargetGen = (current.targetGeneration !== undefined) ? current.targetGeneration : current.generation;
     return bound.runId === current.runId
-        && bound.generation === current.generation
+        && boundTargetGen === currentTargetGen
         && String(bound.databaseId || "") === String(current.databaseId || "")
         && String(bound.token || "").trim() === String(current.token || "").trim();
 }
@@ -1118,20 +1212,20 @@ function isSyncTargetBound(bound, current) {
 }
 
 function databaseMatchesId(dbData, expectedDatabaseId) {
-    if (!dbData || typeof dbData !== "object") return false;
+    if (!dbData || typeof dbData !== "object" || Array.isArray(dbData)) return false;
+    if (dbData.object !== undefined && dbData.object !== "database") return false;
     if (dbData.archived === true || dbData.in_trash === true) return false;
     var expected = extractDatabaseId(expectedDatabaseId);
     if (!expected) return false;
-    if (dbData.id !== undefined && dbData.id !== null && String(dbData.id).length > 0) {
-        return extractDatabaseId(dbData.id) === expected;
-    }
+    if (extractDatabaseId(dbData.id) !== expected) return false;
+    if (!dbData.properties || typeof dbData.properties !== "object" || Array.isArray(dbData.properties)) return false;
     return true;
 }
 
 function pageBelongsToDatabase(pageData, expectedDatabaseId) {
-    if (!pageData || typeof pageData !== "object") return false;
+    if (!pageData || typeof pageData !== "object" || Array.isArray(pageData)) return false;
     if (pageData.archived === true || pageData.in_trash === true) return false;
-    if (!pageData.parent || pageData.parent.type !== "database_id") return false;
+    if (!pageData.parent || typeof pageData.parent !== "object" || pageData.parent.type !== "database_id") return false;
     var expected = extractDatabaseId(expectedDatabaseId);
     var actual = extractDatabaseId(pageData.parent.database_id);
     return expected.length > 0 && actual === expected;
@@ -1185,7 +1279,9 @@ function createSerializedSaveQueue(deps) {
     var queued = null;
     var lastConfirmedText = null;
     var seqCounter = 0;
+    var exitingSeq = 0;
     var skipsIdentical = Boolean(deps && deps.skipsIdenticalWrites);
+    var waitForAbortExit = Boolean(deps && deps.waitForAbortExit);
 
     function fireCallbacks(list, ok, err) {
         if (!Array.isArray(list) || list.length === 0) return;
@@ -1198,7 +1294,7 @@ function createSerializedSaveQueue(deps) {
     }
 
     function launchNext() {
-        if (inFlight || !queued) return;
+        if (inFlight || exitingSeq || !queued) return;
         var nextJob = queued;
         queued = null;
         if (!deps.isReady()) {
@@ -1251,24 +1347,8 @@ function createSerializedSaveQueue(deps) {
             }
             return;
         }
-        if (!inFlight) {
-            if (skipsIdentical && lastConfirmedText !== null && str === lastConfirmedText) {
-                if (typeof callback === "function") {
-                    deps.scheduleNext(function() {
-                        callback(true, "");
-                    });
-                }
-                return;
-            }
-            queued = {
-                text: str,
-                callbacks: (typeof callback === "function") ? [callback] : []
-            };
-            launchNext();
-            return;
-        }
-        // An earlier write is already in flight: NEVER attach this callback to it.
-        // Buffer into queued so a newer write-ahead commit waits for its own disk confirmation.
+        // Always merge into existing queued entry so re-entrant enqueue() calls
+        // from inside fireCallbacks() never clobber previously buffered callbacks.
         if (!queued) {
             queued = {
                 text: str,
@@ -1280,6 +1360,9 @@ function createSerializedSaveQueue(deps) {
                 queued.callbacks.push(callback);
             }
         }
+        if (!inFlight && !exitingSeq) {
+            launchNext();
+        }
     }
 
     function matchesInFlight(seq) {
@@ -1288,7 +1371,18 @@ function createSerializedSaveQueue(deps) {
         return true;
     }
 
+    function onWriteExited(seq) {
+        if (!exitingSeq) return;
+        if (seq !== undefined && seq !== null && seq !== exitingSeq) return;
+        exitingSeq = 0;
+        launchNext();
+    }
+
     function onWriteSucceeded(seq) {
+        if (exitingSeq && seq === exitingSeq) {
+            onWriteExited(seq);
+            return;
+        }
         if (!matchesInFlight(seq)) return;
         if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
         var finished = inFlight;
@@ -1301,6 +1395,10 @@ function createSerializedSaveQueue(deps) {
     function onWriteFailed(seqOrErr, maybeErr) {
         var seq = (typeof seqOrErr === "number") ? seqOrErr : null;
         var errMsg = (typeof seqOrErr === "number") ? maybeErr : seqOrErr;
+        if (exitingSeq && seq === exitingSeq) {
+            onWriteExited(seq);
+            return;
+        }
         if (!matchesInFlight(seq)) return;
         if (typeof deps.stopWatchdog === "function") deps.stopWatchdog();
         var finished = inFlight;
@@ -1316,11 +1414,29 @@ function createSerializedSaveQueue(deps) {
         var finished = inFlight;
         inFlight = null;
         lastConfirmedText = null;
+        var waitingAsyncAbort = false;
         if (typeof finished.abort === "function") {
-            try { finished.abort(); } catch (e) {}
+            if (waitForAbortExit) {
+                exitingSeq = seq;
+                waitingAsyncAbort = true;
+            }
+            try {
+                var abortResult = finished.abort();
+                if (abortResult === false && exitingSeq === seq) {
+                    exitingSeq = 0;
+                    waitingAsyncAbort = false;
+                }
+            } catch (e) {
+                if (exitingSeq === seq) {
+                    exitingSeq = 0;
+                    waitingAsyncAbort = false;
+                }
+            }
         }
         fireCallbacks(finished.callbacks, false, "Timed out saving local sync state");
-        launchNext();
+        if (!waitingAsyncAbort) {
+            launchNext();
+        }
     }
 
     function abortAll() {
@@ -1329,6 +1445,7 @@ function createSerializedSaveQueue(deps) {
         var pending = queued;
         inFlight = null;
         queued = null;
+        exitingSeq = 0;
         if (cur && typeof cur.abort === "function") {
             try { cur.abort(); } catch (e) {}
         }
@@ -1341,6 +1458,7 @@ function createSerializedSaveQueue(deps) {
         enqueue: enqueue,
         onWriteSucceeded: onWriteSucceeded,
         onWriteFailed: onWriteFailed,
+        onWriteExited: onWriteExited,
         onWatchdogTimeout: onWatchdogTimeout,
         abortAll: abortAll
     };
@@ -1367,6 +1485,7 @@ function createSyncController(deps) {
             runId: runId || 0,
             enabled: Boolean(s.enabled),
             generation: Number(s.syncGeneration || 0),
+            targetGeneration: Number(s.targetGeneration !== undefined ? s.targetGeneration : (s.syncGeneration || 0)),
             databaseId: String(s.databaseId || "").trim(),
             token: String(s.token || "").trim()
         };
@@ -1407,6 +1526,9 @@ function createSyncController(deps) {
         deps.bumpGeneration();
         abortSyncWork();
         if (abortSetupToo) {
+            if (typeof deps.bumpTargetGeneration === "function") {
+                deps.bumpTargetGeneration();
+            }
             abortSetupWork(true);
         }
     }
@@ -1611,6 +1733,11 @@ function createSyncController(deps) {
                             wasCreate: true,
                             includedAnnotation: hadAnnotation
                         }));
+                        if (!resPageId) {
+                            failedThisPass[prepared.id] = true;
+                            stopPass(false);
+                            return;
+                        }
                         step();
                         return;
                     }
@@ -1690,7 +1817,7 @@ function createSyncController(deps) {
                     stopPass(false);
                     return;
                 }
-                if (!colName) {
+                if (!colName || !String(colName).trim()) {
                     failedThisPass[item.id] = true;
                     deps.setQueue(markSyncResult(state().queue, item.id, {
                         ok: false,
@@ -1701,71 +1828,111 @@ function createSyncController(deps) {
                     step();
                     return;
                 }
-                var queryBody = buildReconcileQueryPayload(colName, item.clientSessionId);
-                if (!queryBody) {
-                    failedThisPass[item.id] = true;
-                    deps.setQueue(markSyncResult(state().queue, item.id, {
-                        ok: false,
-                        uncertain: true,
-                        manualRetryOnly: true,
-                        error: "Session is missing a valid Sync ID — kept local to avoid duplicates."
-                    }));
-                    step();
-                    return;
-                }
+                var seenCursors = Object.create(null);
 
-                activeSyncAbort = deps.request("POST", "/databases/" + startDbId + "/query", queryBody, bound.token, function(qRes) {
-                    activeSyncAbort = null;
-                    if (!isBound()) return;
-                    // If the Sync ID column was renamed in Notion, refresh schema once via property ID and re-query
-                    if (qRes && !qRes.ok && !qRes.uncertain && qRes.status === 400 && !schemaRefreshedThisPass) {
-                        schemaRefreshedThisPass = true;
-                        activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
-                            activeSyncAbort = null;
-                            if (!isBound()) return;
-                            if (!sRes || !sRes.ok || !databaseMatchesId(sRes.data, startDbId)) {
+                function queryPage(cursor, pageCount) {
+                    if (!isBound()) {
+                        stopPass(false);
+                        return;
+                    }
+                    var queryBody = buildReconcileQueryPayload(colName, item.clientSessionId, cursor);
+                    if (!queryBody) {
+                        failedThisPass[item.id] = true;
+                        deps.setQueue(markSyncResult(state().queue, item.id, {
+                            ok: false,
+                            uncertain: true,
+                            manualRetryOnly: true,
+                            error: cursor
+                                ? "Invalid pagination cursor while verifying uncertain session — kept local to avoid duplicates."
+                                : "Session is missing a valid Sync ID — kept local to avoid duplicates."
+                        }));
+                        step();
+                        return;
+                    }
+
+                    activeSyncAbort = deps.request("POST", "/databases/" + startDbId + "/query", queryBody, bound.token, function(qRes) {
+                        activeSyncAbort = null;
+                        if (!isBound()) return;
+                        // If the Sync ID column was renamed in Notion, refresh schema once via property ID and re-query
+                        if (!cursor && qRes && !qRes.ok && !qRes.uncertain && qRes.status === 400 && !schemaRefreshedThisPass) {
+                            schemaRefreshedThisPass = true;
+                            activeSyncAbort = deps.request("GET", "/databases/" + startDbId, null, bound.token, function(sRes) {
+                                activeSyncAbort = null;
+                                if (!isBound()) return;
+                                if (!sRes || !sRes.ok || !databaseMatchesId(sRes.data, startDbId)) {
+                                    failedThisPass[item.id] = true;
+                                    deps.setQueue(markSyncResult(state().queue, item.id, {
+                                        ok: false,
+                                        uncertain: true,
+                                        manualRetryOnly: true,
+                                        error: "Could not inspect Notion database to verify uncertain session (" + ((sRes && sRes.error) || "database unavailable") + ") — kept local to avoid duplicates."
+                                    }));
+                                    stopPass(false);
+                                    return;
+                                }
+                                var refreshed = deps.applySchema(sRes.data);
+                                runQueryWithColumn(resolveSyncIdColumn(refreshed));
+                            });
+                            return;
+                        }
+                        var verdict = evaluateReconcileResponse(qRes, startDbId, item.clientSessionId, colName);
+                        if (verdict.outcome === "found") {
+                            // Already committed in Notion: adopt pageId, mark synced, NEVER call POST /pages
+                            deps.setQueue(markSyncResult(state().queue, item.id, {
+                                ok: true,
+                                pageId: verdict.pageId,
+                                wasCreate: true,
+                                includedAnnotation: false
+                            }));
+                            step();
+                            return;
+                        }
+                        if (verdict.outcome === "absent") {
+                            // Confirmed absent with a valid, non-truncated 200 response -> safe to create
+                            sendCreate(item);
+                            return;
+                        }
+                        if (verdict.outcome === "more") {
+                            var nextCursor = normalizeReconcileCursor(verdict.nextCursor);
+                            if (!nextCursor || seenCursors[nextCursor]) {
                                 failedThisPass[item.id] = true;
                                 deps.setQueue(markSyncResult(state().queue, item.id, {
                                     ok: false,
                                     uncertain: true,
                                     manualRetryOnly: true,
-                                    error: "Could not inspect Notion database to verify uncertain session (" + ((sRes && sRes.error) || "database unavailable") + ") — kept local to avoid duplicates."
+                                    error: "Could not verify whether session was already created in Notion (invalid or repeated pagination cursor) — kept local to avoid duplicates."
                                 }));
                                 stopPass(false);
                                 return;
                             }
-                            var refreshed = deps.applySchema(sRes.data);
-                            runQueryWithColumn(resolveSyncIdColumn(refreshed));
-                        });
-                        return;
-                    }
-                    var verdict = evaluateReconcileResponse(qRes, startDbId, item.clientSessionId, colName);
-                    if (verdict.outcome === "found") {
-                        // Already committed in Notion: adopt pageId, mark synced, NEVER call POST /pages
+                            if (pageCount >= MAX_RECONCILE_PAGES) {
+                                failedThisPass[item.id] = true;
+                                deps.setQueue(markSyncResult(state().queue, item.id, {
+                                    ok: false,
+                                    uncertain: true,
+                                    manualRetryOnly: true,
+                                    error: "Could not verify whether session was already created in Notion (exceeded reconciliation pagination limit) — kept local to avoid duplicates."
+                                }));
+                                stopPass(false);
+                                return;
+                            }
+                            seenCursors[nextCursor] = true;
+                            queryPage(nextCursor, pageCount + 1);
+                            return;
+                        }
+                        // Inconclusive / failed reconciliation -> do NOT blindly retry POST /pages
+                        failedThisPass[item.id] = true;
                         deps.setQueue(markSyncResult(state().queue, item.id, {
-                            ok: true,
-                            pageId: verdict.pageId,
-                            wasCreate: true,
-                            includedAnnotation: false
+                            ok: false,
+                            uncertain: true,
+                            manualRetryOnly: true,
+                            error: "Could not verify whether session was already created in Notion (" + verdict.error + ") — kept local to avoid duplicates."
                         }));
-                        step();
-                        return;
-                    }
-                    if (verdict.outcome === "absent") {
-                        // Confirmed absent with a valid, non-truncated 200 response -> safe to create
-                        sendCreate(item);
-                        return;
-                    }
-                    // Inconclusive / failed reconciliation -> do NOT blindly retry POST /pages
-                    failedThisPass[item.id] = true;
-                    deps.setQueue(markSyncResult(state().queue, item.id, {
-                        ok: false,
-                        uncertain: true,
-                        manualRetryOnly: true,
-                        error: "Could not verify whether session was already created in Notion (" + verdict.error + ") — kept local to avoid duplicates."
-                    }));
-                    stopPass(false);
-                });
+                        stopPass(false);
+                    });
+                }
+
+                queryPage("", 1);
             }
 
             // If schema doesn't yet know Sync ID, inspect database schema once before concluding unavailable
@@ -1865,11 +2032,16 @@ function createSyncController(deps) {
                         activeSetupAbort = null;
                         if (!isBound()) return;
                         deps.setBusy(false);
-                        if (!pRes || !pRes.ok) {
+                        if (!pRes || !pRes.ok || !pRes.data || typeof pRes.data !== "object" || Array.isArray(pRes.data)) {
                             deps.setStatus((pRes && pRes.error) || "Failed to inspect Notion page", true);
                             return;
                         }
-                        if (pRes.data && (pRes.data.archived || pRes.data.in_trash)) {
+                        if ((pRes.data.object !== undefined && pRes.data.object !== "page")
+                            || extractDatabaseId(pRes.data.id) !== bound.databaseId) {
+                            deps.setStatus("Notion returned an unexpected page response.", true);
+                            return;
+                        }
+                        if (pRes.data.archived === true || pRes.data.in_trash === true) {
                             deps.setStatus("This page is in Notion's Trash — restore it or paste an active page link.", true);
                             return;
                         }
@@ -1882,8 +2054,18 @@ function createSyncController(deps) {
                 return;
             }
             deps.setBusy(false);
-            if (res.data && (res.data.archived || res.data.in_trash)) {
+            if (res.data && typeof res.data === "object" && !Array.isArray(res.data)
+                && (res.data.archived === true || res.data.in_trash === true)) {
+                if ((res.data.object !== undefined && res.data.object !== "database")
+                    || extractDatabaseId(res.data.id) !== bound.databaseId) {
+                    deps.setStatus("Notion returned an unexpected database response.", true);
+                    return;
+                }
                 deps.setStatus("This database is in Notion's Trash. Click Setup Database to create a new one, or paste a page link.", true);
+                return;
+            }
+            if (!databaseMatchesId(res.data, bound.databaseId)) {
+                deps.setStatus("Notion returned an unexpected database response.", true);
                 return;
             }
             var inspected = deps.applySchema(res.data);
@@ -1928,14 +2110,30 @@ function createSyncController(deps) {
                 activeSetupAbort = null;
                 if (!isBound()) return;
                 deps.setBusy(false);
-                if (!cRes || !cRes.ok || !cRes.data) {
+                if (!cRes || !cRes.ok || !cRes.data || typeof cRes.data !== "object" || Array.isArray(cRes.data)) {
                     deps.setStatus((cRes && cRes.error) || "Failed to create database", true);
                     return;
                 }
-                var newDbId = extractDatabaseId(cRes.data.id);
-                if (!newDbId) {
-                    deps.setStatus("Notion returned an invalid database ID.", true);
+                if (cRes.data.object !== undefined && cRes.data.object !== "database") {
+                    deps.setStatus("Notion returned an unexpected database response.", true);
                     return;
+                }
+                if (cRes.data.archived === true || cRes.data.in_trash === true) {
+                    deps.setStatus("Notion returned an archived database response.", true);
+                    return;
+                }
+                var newDbId = extractDatabaseId(cRes.data.id);
+                if (!newDbId || !cRes.data.properties || typeof cRes.data.properties !== "object" || Array.isArray(cRes.data.properties)) {
+                    deps.setStatus("Notion returned an invalid database response.", true);
+                    return;
+                }
+                if (cRes.data.parent !== undefined && cRes.data.parent !== null) {
+                    if (typeof cRes.data.parent !== "object"
+                        || cRes.data.parent.type !== "page_id"
+                        || extractDatabaseId(cRes.data.parent.page_id) !== cleanParentId) {
+                        deps.setStatus("Notion returned a database under an unexpected parent page.", true);
+                        return;
+                    }
                 }
                 var rawUrl = (typeof cRes.data.url === "string" && cRes.data.url.length <= 512)
                     ? cRes.data.url.trim()
@@ -1944,6 +2142,22 @@ function createSyncController(deps) {
                 // Require fresh sync consent before logging to a newly created or replacement database
                 deps.switchToCreatedDatabase(newDbId, safeInput);
                 var created = deps.applySchema(cRes.data);
+                if (created.mismatches.length > 0) {
+                    deps.setStatus(
+                        (isReplacement ? "Created replacement \"" : "Created \"")
+                            + created.dbTitle + "\", but type mismatch remains: " + created.mismatches.join(", "),
+                        true
+                    );
+                    return;
+                }
+                if (created.hasMissing) {
+                    deps.setStatus(
+                        (isReplacement ? "Created replacement \"" : "Created \"")
+                            + created.dbTitle + "\", but missing columns: " + created.missingNames.join(", ") + ".",
+                        true
+                    );
+                    return;
+                }
                 deps.setStatus(
                     (isReplacement ? "Created replacement \"" : "Created \"")
                         + created.dbTitle + "\" database with all columns! Turn on Notion Sync above to start logging.",
@@ -1971,8 +2185,15 @@ function createSyncController(deps) {
                 deps.setStatus((res && res.error) || "Failed to inspect Notion target", true);
                 return;
             }
-            if (res.data && (res.data.archived || res.data.in_trash)) {
-                var parentPageId = (res.data.parent && res.data.parent.type === "page_id")
+            if (res.data && typeof res.data === "object" && !Array.isArray(res.data)
+                && (res.data.archived === true || res.data.in_trash === true)) {
+                if ((res.data.object !== undefined && res.data.object !== "database")
+                    || extractDatabaseId(res.data.id) !== bound.databaseId) {
+                    deps.setBusy(false);
+                    deps.setStatus("Notion returned an unexpected database response.", true);
+                    return;
+                }
+                var parentPageId = (res.data.parent && typeof res.data.parent === "object" && res.data.parent.type === "page_id")
                     ? extractDatabaseId(res.data.parent.page_id)
                     : "";
                 if (parentPageId) {
@@ -1981,6 +2202,11 @@ function createSyncController(deps) {
                     deps.setBusy(false);
                     deps.setStatus("This database is in Notion's Trash — paste a Notion page link and click Setup Database.", true);
                 }
+                return;
+            }
+            if (!databaseMatchesId(res.data, bound.databaseId)) {
+                deps.setBusy(false);
+                deps.setStatus("Notion returned an unexpected database response.", true);
                 return;
             }
             var inspected = deps.applySchema(res.data);
@@ -2007,9 +2233,17 @@ function createSyncController(deps) {
                     deps.setStatus((pRes && pRes.error) || "Failed to update database columns", true);
                     return;
                 }
+                if (!databaseMatchesId(pRes.data, bound.databaseId)) {
+                    deps.setStatus("Notion returned an unexpected database response after updating columns.", true);
+                    return;
+                }
                 var after = deps.applySchema(pRes.data);
                 if (after.mismatches.length > 0) {
                     deps.setStatus("Added " + inspected.missingNames.length + " column(s), but type mismatch remains: " + after.mismatches.join(", "), true);
+                    return;
+                }
+                if (after.hasMissing) {
+                    deps.setStatus("Database update did not add all required columns — still missing: " + after.missingNames.join(", ") + ".", true);
                     return;
                 }
                 deps.setStatus(

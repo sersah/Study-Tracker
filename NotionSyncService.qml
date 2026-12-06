@@ -28,6 +28,7 @@ Singleton {
     property string statusMessage: ""
     property bool statusIsError: false
     property int syncGeneration: 0
+    property int targetGeneration: 0
 
     // Multi-monitor lifecycle tracking
     property int activeWidgetCount: 0
@@ -35,13 +36,13 @@ Singleton {
     property bool _storageSecured: false
     property var _controller: null
     property var _queueSaver: null
+    property var _configSaver: null
     property var _recoveredSessionKeys: ({})
     property var _pendingRecoveredSessions: []
     property var _legacyQueueToMigrate: null
+    property var _legacyMigrationCallbacks: []
     property bool _queueFileWasEmpty: false
     property var _widgetProviders: []
-    property var _pendingHistoryPatches: []
-    property bool _historyPatchLoading: false
 
     signal setupSucceeded()
     signal historyAnnotationApplied(string clientSessionId, string description, string confidence)
@@ -102,7 +103,6 @@ Singleton {
     readonly property string dataDir: Quickshell.env("HOME") + "/.local/share/study-tracker"
     readonly property string configPath: dataDir + "/notion.json"
     readonly property string queuePath: dataDir + "/notion-queue.json"
-    readonly property string historyDataPath: dataDir + "/data.json"
 
     // Constant POSIX sh pipeline: -q disables ~/.curlrc so user config cannot weaken
     // TLS/redirects or alter output; secrets/URL/body pass only via curl -K - stdin.
@@ -112,20 +112,26 @@ Singleton {
         + "--connect-timeout 10 --max-time 15 --max-filesize \"$1\" -K - 2>/dev/null "
         + "| head -c \"$2\""
 
-    // Constant POSIX sh atomic write-ahead pipeline for notion-queue.json:
-    // umask 077 + mktemp + dd conv=fsync + chmod 600 + atomic mv into place.
+    // Constant POSIX sh atomic write-ahead pipeline for notion-queue.json, notion.json, and data.json:
+    // symlink checks + umask 077 + append lockfile + exclusive flock + same-dir mktemp +
+    // exiting signal traps + chmod 600 + dd conv=fsync,nocreat + atomic mv -fT + parent-dir fsync.
     readonly property string atomicQueueWriteCmd:
-        "umask 077 && tmp=$(mktemp \"$1.tmp.XXXXXX\") && "
-        + "trap 'rm -f \"$tmp\"' EXIT HUP INT TERM && "
-        + "dd of=\"$tmp\" conv=fsync status=none && "
-        + "chmod 600 \"$tmp\" && mv -f \"$tmp\" \"$1\" && "
-        + "trap - EXIT HUP INT TERM"
+        "umask 077 && dir=$(dirname -- \"$1\") && lock=\"$1.lock\" && "
+        + "[ ! -L \"$dir\" ] && [ ! -L \"$1\" ] && [ ! -L \"$lock\" ] && "
+        + "exec 9>>\"$lock\" && chmod 600 -- \"$lock\" && flock -w 4 9 && "
+        + "tmp=$(mktemp -- \"$1.tmp.XXXXXX\") && "
+        + "trap 'rm -f -- \"$tmp\"' EXIT && trap 'exit 129' HUP && trap 'exit 130' INT && trap 'exit 143' TERM && "
+        + "chmod 600 -- \"$tmp\" && "
+        + "dd of=\"$tmp\" conv=fsync,nocreat status=none && "
+        + "mv -fT -- \"$tmp\" \"$1\" && "
+        + "trap - EXIT HUP INT TERM && "
+        + "sync -- \"$dir\""
 
     Process {
         id: ensureStorageProc
         command: [
             "sh", "-c",
-            "mkdir -m 700 -p \"$1\" && chmod 700 \"$1\" && (umask 077 && touch \"$2\" \"$3\") && chmod 600 \"$2\" \"$3\"",
+            "[ ! -L \"$1\" ] && [ ! -L \"$2\" ] && [ ! -L \"$3\" ] && mkdir -m 700 -p -- \"$1\" && [ ! -L \"$1\" ] && chmod 700 -- \"$1\" && (umask 077 && touch -- \"$2\" \"$3\") && [ ! -L \"$2\" ] && [ ! -L \"$3\" ] && chmod 600 -- \"$2\" \"$3\"",
             "sh", service.dataDir, service.configPath, service.queuePath
         ]
         onExited: function(exitCode) {
@@ -154,36 +160,37 @@ Singleton {
                         throw new Error("notion.json exceeds size limit")
                     }
                     const parsed = JSON.parse(content)
-                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                        let consentChanged = false
-                        let targetChanged = false
-                        if (typeof parsed.enabled === "boolean") {
-                            if (parsed.enabled !== service.enabled) consentChanged = true
-                            service.enabled = parsed.enabled
-                        }
-                        if (typeof parsed.token === "string") {
-                            const nextTok = parsed.token.trim()
-                            if (nextTok !== service.token) targetChanged = true
-                            service.token = nextTok
-                        }
-                        if (typeof parsed.databaseInput === "string") {
-                            service.databaseInput = parsed.databaseInput
-                        }
-                        const extracted = Notion.extractDatabaseId(parsed.databaseId || parsed.databaseInput || "")
-                        if (extracted !== service.databaseId) targetChanged = true
-                        service.databaseId = extracted
-                        if (consentChanged || targetChanged) {
-                            service._ensureController().invalidateSync(targetChanged)
-                        }
-                        if (typeof parsed.minMinutes === "number" && parsed.minMinutes >= 1 && parsed.minMinutes <= 180) {
-                            service.minMinutes = Math.round(parsed.minMinutes)
-                        }
-                        if (parsed.columnNames && typeof parsed.columnNames === "object") {
-                            service.columnNames = Notion.normalizeColumnNames(parsed.columnNames)
-                        }
-                        if (parsed.schema && typeof parsed.schema === "object") {
-                            service.schema = parsed.schema
-                        }
+                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                        throw new Error("notion.json root value must be an object")
+                    }
+                    let consentChanged = false
+                    let targetChanged = false
+                    if (typeof parsed.enabled === "boolean") {
+                        if (parsed.enabled !== service.enabled) consentChanged = true
+                        service.enabled = parsed.enabled
+                    }
+                    if (typeof parsed.token === "string") {
+                        const nextTok = parsed.token.trim()
+                        if (nextTok !== service.token) targetChanged = true
+                        service.token = nextTok
+                    }
+                    if (typeof parsed.databaseInput === "string") {
+                        service.databaseInput = parsed.databaseInput
+                    }
+                    const extracted = Notion.extractDatabaseId(parsed.databaseId || parsed.databaseInput || "")
+                    if (extracted !== service.databaseId) targetChanged = true
+                    service.databaseId = extracted
+                    if (consentChanged || targetChanged) {
+                        service._ensureController().invalidateSync(targetChanged)
+                    }
+                    if (typeof parsed.minMinutes === "number" && parsed.minMinutes >= 1 && parsed.minMinutes <= 180) {
+                        service.minMinutes = Math.round(parsed.minMinutes)
+                    }
+                    if (parsed.columnNames && typeof parsed.columnNames === "object") {
+                        service.columnNames = Notion.normalizeColumnNames(parsed.columnNames)
+                    }
+                    if (parsed.schema && typeof parsed.schema === "object") {
+                        service.schema = parsed.schema
                     }
                 }
                 service.configReady = true
@@ -253,8 +260,8 @@ Singleton {
         }
     }
 
-    // Per-write sequence-bound atomic fsync writer for notion-queue.json.
-    // Eliminates FileView stale-signal races and guarantees disk commit before POST /pages.
+    // Per-write sequence-bound atomic fsync writer for notion-queue.json and notion.json.
+    // Eliminates FileView stale-signal/dropped-write races and guarantees full disk durability.
     Component {
         id: atomicQueueWriteComp
 
@@ -265,8 +272,17 @@ Singleton {
             property string targetPath: ""
             property string payloadText: ""
             property string writeCmd: ""
+            property var targetSaver: null
             property bool done: false
             property bool aborted: false
+            property bool procExited: false
+            property bool destroyedQueued: false
+
+            property Timer cleanupFallbackTimer: Timer {
+                interval: 2500
+                repeat: false
+                onTriggered: job.cleanup()
+            }
 
             property Process proc: Process {
                 stdinEnabled: true
@@ -282,16 +298,19 @@ Singleton {
                     }
                 }
                 onExited: function(exitCode) {
+                    job.procExited = true
+                    job.cleanupFallbackTimer.stop()
                     if (job.aborted || job.done) {
                         job.cleanup()
                         return
                     }
                     job.done = true
+                    const saver = job.targetSaver || service._ensureQueueSaver()
                     if (exitCode === 0) {
-                        service._ensureQueueSaver().onWriteSucceeded(job.seq)
+                        saver.onWriteSucceeded(job.seq)
                     } else {
-                        console.warn("StudyTracker: notion-queue.json atomic write failed (exit code " + exitCode + ")")
-                        service._ensureQueueSaver().onWriteFailed(job.seq, "disk write error " + exitCode)
+                        console.warn("StudyTracker: atomic write failed for " + job.targetPath + " (exit code " + exitCode + ")")
+                        saver.onWriteFailed(job.seq, "disk write error " + exitCode)
                     }
                     job.cleanup()
                 }
@@ -307,15 +326,29 @@ Singleton {
             }
 
             function abort() {
-                if (aborted) return
+                if (aborted) return false
                 aborted = true
                 done = true
                 payloadText = ""
-                if (proc.running) proc.running = false
+                if (proc.running && !procExited) {
+                    proc.running = false
+                    cleanupFallbackTimer.restart()
+                    return true
+                }
                 cleanup()
+                return false
             }
 
             function cleanup() {
+                if (destroyedQueued) return
+                destroyedQueued = true
+                cleanupFallbackTimer.stop()
+                if (aborted) {
+                    const saver = job.targetSaver || service._ensureQueueSaver()
+                    if (saver && typeof saver.onWriteExited === "function") {
+                        saver.onWriteExited(job.seq)
+                    }
+                }
                 Qt.callLater(function() {
                     try { job.destroy() } catch (e) {}
                 })
@@ -325,7 +358,7 @@ Singleton {
 
     Timer {
         id: queueSaveWatchdog
-        interval: 6000
+        interval: 8000
         repeat: false
         property int pendingSeq: 0
         property var onTimeoutCb: null
@@ -337,61 +370,17 @@ Singleton {
         }
     }
 
-    // Single centralized writer for mirroring local annotations into data.json
-    // so N monitors never race on concurrent data.json writes.
-    FileView {
-        id: historyDataFile
-        printErrors: false
-        atomicWrites: true
-        onLoaded: {
-            service._historyPatchLoading = false
-            const patches = service._pendingHistoryPatches.slice()
-            service._pendingHistoryPatches = []
-            if (patches.length === 0) return
-            try {
-                const content = text()
-                if (!content || content.length === 0) return
-                if (Notion.utf8ByteLength(content) > 10 * 1024 * 1024) return
-                const parsed = JSON.parse(content)
-                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.history)) return
-                let changed = false
-                for (let p = 0; p < patches.length; p++) {
-                    const patch = patches[p]
-                    for (let i = 0; i < parsed.history.length; i++) {
-                        const rec = parsed.history[i]
-                        if (rec && rec.clientSessionId === patch.clientSessionId) {
-                            parsed.history[i] = Object.assign({}, rec, {
-                                description: patch.description,
-                                confidence: patch.confidence
-                            })
-                            changed = true
-                        }
-                    }
-                }
-                if (changed) {
-                    parsed.lastSaved = new Date().toISOString()
-                    historyDataFile.setText(JSON.stringify(parsed, null, 2))
-                }
-            } catch (e) {
-                console.warn("StudyTracker: failed to persist local annotation to data.json:", e)
-            }
-            if (service._pendingHistoryPatches.length > 0) {
-                service._flushHistoryPatches()
-            }
-        }
-        onLoadFailed: function() {
-            service._historyPatchLoading = false
-            service._pendingHistoryPatches = []
-        }
-    }
-
-    function _flushHistoryPatches() {
-        if (service._historyPatchLoading || service._pendingHistoryPatches.length === 0) return
-        service._historyPatchLoading = true
-        if (historyDataFile.path === service.historyDataPath) {
-            historyDataFile.reload()
-        } else {
-            historyDataFile.path = service.historyDataPath
+    Timer {
+        id: configSaveWatchdog
+        interval: 8000
+        repeat: false
+        property int pendingSeq: 0
+        property var onTimeoutCb: null
+        onTriggered: {
+            const cb = configSaveWatchdog.onTimeoutCb
+            configSaveWatchdog.onTimeoutCb = null
+            configSaveWatchdog.pendingSeq = 0
+            if (typeof cb === "function") cb()
         }
     }
 
@@ -414,6 +403,14 @@ Singleton {
             property bool aborted: false
             property bool oversizedAborted: false
             property bool timedOut: false
+            property bool procExited: false
+            property bool destroyedQueued: false
+
+            property Timer cleanupFallbackTimer: Timer {
+                interval: 2500
+                repeat: false
+                onTriggered: req.cleanup()
+            }
 
             property Timer watchdog: Timer {
                 interval: (Notion.REQUEST_TIMEOUT_SEC + 3) * 1000
@@ -421,7 +418,6 @@ Singleton {
                 onTriggered: {
                     if (req.finished || req.aborted) return
                     req.timedOut = true
-                    if (req.proc.running) req.proc.running = false
                     req.complete({
                         ok: false,
                         status: 0,
@@ -462,6 +458,8 @@ Singleton {
                     }
                 }
                 onExited: function(exitCode) {
+                    req.procExited = true
+                    req.cleanupFallbackTimer.stop()
                     if (req.aborted || req.finished) {
                         req.cleanup()
                         return
@@ -522,8 +520,12 @@ Singleton {
                 buffer = ""
                 callback = null
                 watchdog.stop()
-                if (proc.running) proc.running = false
-                cleanup()
+                if (proc.running && !procExited) {
+                    proc.running = false
+                    cleanupFallbackTimer.restart()
+                } else {
+                    cleanup()
+                }
             }
 
             function complete(result) {
@@ -534,11 +536,22 @@ Singleton {
                 callback = null
                 configText = ""
                 buffer = ""
+                const wasRunning = proc.running && !procExited
+                if (wasRunning) {
+                    proc.running = false
+                }
                 if (typeof cb === "function") cb(result)
-                cleanup()
+                if (wasRunning && !procExited) {
+                    cleanupFallbackTimer.restart()
+                } else {
+                    cleanup()
+                }
             }
 
             function cleanup() {
+                if (destroyedQueued) return
+                destroyedQueued = true
+                cleanupFallbackTimer.stop()
                 Qt.callLater(function() {
                     try { req.destroy() } catch (e) {}
                 })
@@ -671,11 +684,15 @@ Singleton {
                     queue: service.queue,
                     busy: service.busy,
                     syncInFlight: service.syncInFlight,
-                    syncGeneration: service.syncGeneration
+                    syncGeneration: service.syncGeneration,
+                    targetGeneration: service.targetGeneration
                 }
             },
             bumpGeneration: function() {
                 service.syncGeneration += 1
+            },
+            bumpTargetGeneration: function() {
+                service.targetGeneration += 1
             },
             setBusy: function(v) {
                 service.busy = Boolean(v)
@@ -749,8 +766,70 @@ Singleton {
         }
     }
 
-    function _saveConfigToDisk() {
-        if (!service._storageSecured || !service.configReady || !notionConfigFile.path) return
+    function _ensureConfigSaver() {
+        if (service._configSaver) return service._configSaver
+        service._configSaver = Notion.createSerializedSaveQueue({
+            isReady: function() { return service._storageSecured && service.configReady },
+            skipsIdenticalWrites: false,
+            waitForAbortExit: true,
+            writeText: function(text, seq) {
+                if (!service._storageSecured || !service.configReady) {
+                    Qt.callLater(function() {
+                        service._ensureConfigSaver().onWriteFailed(seq, "Local config storage is not ready")
+                    })
+                    return null
+                }
+                const jobObj = atomicQueueWriteComp.createObject(service, {
+                    seq: seq,
+                    targetPath: service.configPath,
+                    payloadText: text,
+                    writeCmd: service.atomicQueueWriteCmd,
+                    targetSaver: service._configSaver
+                })
+                if (!jobObj) {
+                    Qt.callLater(function() {
+                        service._ensureConfigSaver().onWriteFailed(seq, "Could not start atomic config write")
+                    })
+                    return null
+                }
+                jobObj.start()
+                return function() { return jobObj.abort() }
+            },
+            startWatchdog: function(seq, onTimeout) {
+                configSaveWatchdog.pendingSeq = seq
+                configSaveWatchdog.onTimeoutCb = onTimeout
+                configSaveWatchdog.restart()
+            },
+            stopWatchdog: function() {
+                configSaveWatchdog.stop()
+                configSaveWatchdog.pendingSeq = 0
+                configSaveWatchdog.onTimeoutCb = null
+            },
+            scheduleNext: function(fn) {
+                Qt.callLater(fn)
+            }
+        })
+        return service._configSaver
+    }
+
+    function _saveConfigToDisk(callback) {
+        const wrappedCb = function(ok, err) {
+            if (!ok) {
+                console.warn("StudyTracker: failed to save notion.json:", err)
+                service.statusIsError = true
+                service.statusMessage = "Failed to save Notion settings to disk"
+                    + (err ? (" (" + String(err) + ")") : "") + "."
+            }
+            if (typeof callback === "function") {
+                try { callback(ok, err) } catch (e) {}
+            }
+        }
+        if (!service._storageSecured || !service.configReady) {
+            Qt.callLater(function() {
+                wrappedCb(false, "Local config storage is not ready")
+            })
+            return
+        }
         const payload = {
             enabled: service.enabled,
             token: service.token,
@@ -760,7 +839,7 @@ Singleton {
             columnNames: service.columnNames,
             schema: service.schema
         }
-        notionConfigFile.setText(JSON.stringify(payload, null, 2))
+        service._ensureConfigSaver().enqueue(JSON.stringify(payload, null, 2), wrappedCb)
     }
 
     function _ensureQueueSaver() {
@@ -768,6 +847,7 @@ Singleton {
         service._queueSaver = Notion.createSerializedSaveQueue({
             isReady: function() { return service._storageSecured && service.queueReady },
             skipsIdenticalWrites: false,
+            waitForAbortExit: true,
             writeText: function(text, seq) {
                 if (!service._storageSecured || !service.queueReady) {
                     Qt.callLater(function() {
@@ -779,7 +859,8 @@ Singleton {
                     seq: seq,
                     targetPath: service.queuePath,
                     payloadText: text,
-                    writeCmd: service.atomicQueueWriteCmd
+                    writeCmd: service.atomicQueueWriteCmd,
+                    targetSaver: service._queueSaver
                 })
                 if (!jobObj) {
                     Qt.callLater(function() {
@@ -788,7 +869,7 @@ Singleton {
                     return null
                 }
                 jobObj.start()
-                return function() { jobObj.abort() }
+                return function() { return jobObj.abort() }
             },
             startWatchdog: function(seq, onTimeout) {
                 queueSaveWatchdog.pendingSeq = seq
@@ -814,37 +895,84 @@ Singleton {
 
     Component.onDestruction: {
         queueSaveWatchdog.stop()
-        if (service._queueSaver) {
-            service._queueSaver.abortAll()
-        }
+        configSaveWatchdog.stop()
         if (service._controller) {
             service._controller.invalidateSync(true)
         }
     }
 
-    // One-time migration from legacy data.json notionQueue into dedicated notion-queue.json
-    function migrateLegacyQueue(legacyQueue) {
-        if (!Array.isArray(legacyQueue) || legacyQueue.length === 0) return
+    function _fireLegacyMigrationCallbacks(ok) {
+        const cbs = service._legacyMigrationCallbacks || []
+        service._legacyMigrationCallbacks = []
+        for (let i = 0; i < cbs.length; i++) {
+            if (typeof cbs[i] === "function") {
+                try { cbs[i](Boolean(ok)) } catch (e) {}
+            }
+        }
+    }
+
+    // One-time migration from legacy data.json notionQueue into dedicated notion-queue.json.
+    // Invokes onConfirmed(ok) ONLY after notion-queue.json durability is confirmed (or true if nothing to migrate).
+    function migrateLegacyQueue(legacyQueue, onConfirmed) {
+        if (!Array.isArray(legacyQueue) || legacyQueue.length === 0) {
+            if (typeof onConfirmed === "function") {
+                Qt.callLater(function() {
+                    try { onConfirmed(true) } catch (e) {}
+                })
+            }
+            return
+        }
         if (!service.queueReady) {
             if (!service._legacyQueueToMigrate) service._legacyQueueToMigrate = legacyQueue
+            if (typeof onConfirmed === "function") {
+                const nextCbs = (service._legacyMigrationCallbacks || []).slice()
+                nextCbs.push(onConfirmed)
+                service._legacyMigrationCallbacks = nextCbs
+            }
             return
         }
         if (service._queueFileWasEmpty && (!service.queue || service.queue.length === 0)) {
-            service.queue = Notion.normalizeQueue(legacyQueue)
+            const migrated = Notion.normalizeQueue(legacyQueue)
+            if (migrated.length === 0) {
+                if (typeof onConfirmed === "function") {
+                    Qt.callLater(function() {
+                        try { onConfirmed(true) } catch (e) {}
+                    })
+                }
+                return
+            }
+            service.queue = migrated
             service._queueFileWasEmpty = false
-            service._saveQueueToDisk()
+            service._saveQueueToDisk(function(ok) {
+                if (typeof onConfirmed === "function") {
+                    try { onConfirmed(Boolean(ok)) } catch (e) {}
+                }
+            })
+            return
+        }
+        if (typeof onConfirmed === "function") {
+            Qt.callLater(function() {
+                try { onConfirmed(true) } catch (e) {}
+            })
         }
     }
 
     function _applyPendingLegacyMigration() {
-        if (service._legacyQueueToMigrate && service._queueFileWasEmpty && service.queue.length === 0) {
-            const legacy = service._legacyQueueToMigrate
-            service._legacyQueueToMigrate = null
-            service.queue = Notion.normalizeQueue(legacy)
+        const legacy = service._legacyQueueToMigrate
+        service._legacyQueueToMigrate = null
+        if (legacy && service._queueFileWasEmpty && (!service.queue || service.queue.length === 0)) {
+            const migrated = Notion.normalizeQueue(legacy)
+            if (migrated.length === 0) {
+                service._fireLegacyMigrationCallbacks(true)
+                return
+            }
+            service.queue = migrated
             service._queueFileWasEmpty = false
-            service._saveQueueToDisk()
+            service._saveQueueToDisk(function(ok) {
+                service._fireLegacyMigrationCallbacks(Boolean(ok))
+            })
         } else {
-            service._legacyQueueToMigrate = null
+            service._fireLegacyMigrationCallbacks(true)
         }
     }
 
@@ -855,7 +983,7 @@ Singleton {
             service._pendingRecoveredSessions = []
             for (let i = 0; i < pending.length; i++) {
                 const rec = pending[i]
-                service.enqueueSession(rec.duration, rec.endDate, rec.tag, rec.mode, rec.clientSessionId)
+                service.enqueueSession(rec.duration, rec.endDate, rec.tag, rec.mode, rec.clientSessionId, true)
             }
         }
         if (service.enabled && service.configured && service.pendingSyncCount > 0) {
@@ -863,7 +991,8 @@ Singleton {
         }
     }
 
-    // Deduplicates crash-recovered sessions if multiple monitor widgets load data.json at startup
+    // Deduplicates crash-recovered sessions and always marks them createState:"uncertain"
+    // so Sync ID reconciliation runs before any POST /pages.
     function enqueueRecoveredSession(recoveryKey, durationSeconds, endDate, tag, mode, clientSessionId) {
         const key = String(recoveryKey || "")
         if (key && service._recoveredSessionKeys[key]) return false
@@ -884,24 +1013,34 @@ Singleton {
             service._pendingRecoveredSessions = list
             return true
         }
-        return service.enqueueSession(durationSeconds, endDate, tag, mode, clientSessionId)
+        return service.enqueueSession(durationSeconds, endDate, tag, mode, clientSessionId, true)
     }
 
     // -------------------------------------------------------------------------
-    // Public Actions (called by BarWidget, Panel, NotionTab)
+    // Public Actions (called by StudyTrackerStore, BarWidget, Panel, NotionTab)
     // -------------------------------------------------------------------------
     function saveConfig(updates) {
         if (!updates) return
+        let recoveredFromCorrupt = false
         // Allow explicit credential re-entry to recover from a corrupt notion.json once storage is secured
-        if (service._storageSecured
+        if (service._storageSecured && !service.configReady
             && ((typeof updates.token === "string" && updates.token.trim().length > 0)
                 || (typeof updates.databaseInput === "string" && updates.databaseInput.trim().length > 0))) {
             service.configReady = true
+            recoveredFromCorrupt = true
+            if (service.statusIsError && service.statusMessage.indexOf("notion.json is corrupt") !== -1) {
+                service.statusIsError = false
+                service.statusMessage = ""
+            }
         }
         let consentChanged = false
         let targetChanged = false
+        let anyChanged = recoveredFromCorrupt
         if (typeof updates.enabled === "boolean") {
-            if (updates.enabled !== service.enabled) consentChanged = true
+            if (updates.enabled !== service.enabled) {
+                consentChanged = true
+                anyChanged = true
+            }
             service.enabled = updates.enabled
             if (service.enabled && service.statusMessage) {
                 service.statusMessage = service.statusMessage.replace(" Turn on Notion Sync above to start logging.", "")
@@ -912,6 +1051,7 @@ Singleton {
             if (nextToken !== service.token) {
                 service.token = nextToken
                 targetChanged = true
+                anyChanged = true
                 if (typeof updates.enabled !== "boolean" && service.enabled) {
                     service.enabled = false
                     consentChanged = true
@@ -919,12 +1059,15 @@ Singleton {
             }
         }
         if (typeof updates.databaseInput === "string") {
-            service.databaseInput = updates.databaseInput.trim()
+            const nextInput = updates.databaseInput.trim()
+            if (nextInput !== service.databaseInput) anyChanged = true
+            service.databaseInput = nextInput
             const nextId = Notion.extractDatabaseId(service.databaseInput)
             if (nextId !== service.databaseId) {
                 service.databaseId = nextId
                 service.schema = null
                 targetChanged = true
+                anyChanged = true
                 if (typeof updates.enabled !== "boolean" && service.enabled) {
                     service.enabled = false
                     consentChanged = true
@@ -932,17 +1075,39 @@ Singleton {
             }
         }
         if (typeof updates.minMinutes === "number") {
-            service.minMinutes = Math.max(1, Math.min(180, Math.round(updates.minMinutes)))
+            const nextMin = Math.max(1, Math.min(180, Math.round(updates.minMinutes)))
+            if (nextMin !== service.minMinutes) {
+                service.minMinutes = nextMin
+                anyChanged = true
+            }
         }
         if (updates.columnNames && typeof updates.columnNames === "object") {
-            service.columnNames = Notion.normalizeColumnNames(updates.columnNames)
-            service.schema = null
-            targetChanged = true
+            const nextCols = Notion.normalizeColumnNames(updates.columnNames)
+            const curCols = Notion.normalizeColumnNames(service.columnNames)
+            let colsChanged = false
+            for (let i = 0; i < Notion.COLUMN_ORDER.length; i++) {
+                const key = Notion.COLUMN_ORDER[i]
+                if (nextCols[key] !== curCols[key]) {
+                    colsChanged = true
+                    break
+                }
+            }
+            if (colsChanged) {
+                service.columnNames = nextCols
+                service.schema = null
+                targetChanged = true
+                anyChanged = true
+            }
         }
         if (consentChanged || targetChanged) {
             service._ensureController().invalidateSync(targetChanged)
         }
-        service._saveConfigToDisk()
+        if (anyChanged) {
+            service._saveConfigToDisk()
+        }
+        if (recoveredFromCorrupt) {
+            service._onStorageReady()
+        }
     }
 
     function testConnection() {
@@ -955,10 +1120,25 @@ Singleton {
         service._ensureController().setupColumns(tags, colorFn)
     }
 
-    function enqueueSession(durationSeconds, endDate, tag, mode, clientSessionId) {
+    function enqueueSession(durationSeconds, endDate, tag, mode, clientSessionId, startUncertain) {
         if (!service.enabled || !service.configured) return false
         if (durationSeconds < service.minMinutes * 60) return false
-        const item = Notion.createQueueItem(durationSeconds, endDate, tag, mode, service.databaseId, clientSessionId)
+        const cleanCid = Notion.normalizeClientSessionId(clientSessionId)
+        if (cleanCid) {
+            const cur = service.queue || []
+            for (let i = 0; i < cur.length; i++) {
+                if (cur[i] && cur[i].clientSessionId === cleanCid) return false
+            }
+        }
+        const item = Notion.createQueueItem(
+            durationSeconds,
+            endDate,
+            tag,
+            mode,
+            service.databaseId,
+            cleanCid || clientSessionId,
+            Boolean(startUncertain)
+        )
         const next = (service.queue || []).slice()
         next.unshift(item)
         service.queue = next
@@ -983,10 +1163,6 @@ Singleton {
             const cleanId = String(targetItem.clientSessionId)
             const cleanDesc = String(description || "").trim().slice(0, 2000)
             const cleanConf = String(confidence || "").trim()
-            const nextPatches = service._pendingHistoryPatches.slice()
-            nextPatches.push({ clientSessionId: cleanId, description: cleanDesc, confidence: cleanConf })
-            service._pendingHistoryPatches = nextPatches
-            service._flushHistoryPatches()
             service.historyAnnotationApplied(cleanId, cleanDesc, cleanConf)
         }
         // Only trigger Notion sync for pre-create items; post-create annotations stay strictly local

@@ -385,7 +385,7 @@ Ui.Panel {
                         border.width: sel ? 1 : 0
                         border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55)
 
-                        Behavior on color { ColorAnimation { duration: 120 } }
+                        Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
                         Canvas {
                             id: notionIconCanvas
@@ -503,7 +503,7 @@ Ui.Panel {
                                     ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.45)
                                     : root.hairline
 
-                                Behavior on border.color { ColorAnimation { duration: 200 } }
+                                Behavior on border.color { ColorAnimation { duration: Style.duration(200) } }
 
                                 Column {
                                     id: timerCol
@@ -542,7 +542,7 @@ Ui.Panel {
                                                 font.pixelSize: Style.font.displayLarge * 1.6
                                                 font.bold: true
                                                 color: root.running ? Commons.Color.accent : root.fg
-                                                Behavior on color { ColorAnimation { duration: 200 } }
+                                                Behavior on color { ColorAnimation { duration: Style.duration(200) } }
                                             }
 
                                             // Tag-Pill
@@ -670,7 +670,7 @@ Ui.Panel {
                                             color: Commons.Color.accent
                                             Behavior on width {
                                                 enabled: root.opened && root.currentTab === 0
-                                                NumberAnimation { duration: 300 }
+                                                NumberAnimation { duration: Style.duration(300) }
                                             }
                                         }
                                     }
@@ -1297,7 +1297,7 @@ Ui.Panel {
                                                     color: heatmapScrollBar.pressed
                                                         ? Commons.Color.accent
                                                         : (heatmapScrollBar.hovered ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.70) : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.28))
-                                                    Behavior on color { ColorAnimation { duration: 150 } }
+                                                    Behavior on color { ColorAnimation { duration: Style.duration(150) } }
                                                 }
                                                 background: Item {
                                                     implicitHeight: Style.space(6)

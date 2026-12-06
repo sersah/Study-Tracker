@@ -23,6 +23,7 @@ Flickable {
     property bool showColumnOverrides: false
     property int focusedCardFields: 0
     property int focusedColumnFields: 0
+    property bool _suppressCredentialCommit: false
     property var drafts: ({}) // id -> { description, confidence }
 
     component NotionTextField: BoundedTextField {
@@ -115,24 +116,37 @@ Flickable {
         }
     }
 
-    // Only unsynced creates waiting to reach Notion (post-create local notes never retry Notion updates)
+    // Only unsynced creates targeting the active database (post-create local notes never retry Notion updates)
     readonly property var backgroundSyncItems: {
         const q = Array.isArray(NotionSyncService.queue) ? NotionSyncService.queue : []
+        const dbId = NotionSyncService.databaseId
         const out = []
+        if (!dbId) return out
         for (let i = 0; i < q.length; i++) {
             const it = q[i]
-            if (it && !it.pageId && it.createState !== "synced" && it.annotated && it.syncStatus !== "synced") {
-                out.push(it)
-            }
+            if (!it || it.pageId || it.createState === "synced" || !it.annotated || it.syncStatus === "synced") continue
+            if (it.databaseId !== dbId) continue
+            if (it.createState === "uncertain" && it.attemptedDatabaseId && it.attemptedDatabaseId !== dbId) continue
+            out.push(it)
         }
         return out
     }
 
     readonly property bool hasBackgroundErrors: {
         for (let i = 0; i < backgroundSyncItems.length; i++) {
-            if (backgroundSyncItems[i] && backgroundSyncItems[i].syncStatus === "error") return true
+            const it = backgroundSyncItems[i]
+            if (it && (it.syncStatus === "error" || it.manualRetryOnly)) return true
         }
         return false
+    }
+
+    readonly property string firstBackgroundError: {
+        for (let i = 0; i < backgroundSyncItems.length; i++) {
+            if (backgroundSyncItems[i] && backgroundSyncItems[i].lastError) {
+                return String(backgroundSyncItems[i].lastError)
+            }
+        }
+        return ""
     }
 
     function getDraft(id, fallbackDesc, fallbackConf) {
@@ -473,6 +487,7 @@ Flickable {
 
                                     PanelToolTip {
                                         visible: statusIconMouse.containsMouse
+                                        width: Math.min(implicitWidth, Style.space(320))
                                         text: model.synced
                                             ? "Logged to Notion — notes saved after sync stay local"
                                             : (model.syncStatus === "error"
@@ -678,8 +693,8 @@ Flickable {
                             text: notionTab.backgroundSyncItems.length + " unsynced session"
                                 + (notionTab.backgroundSyncItems.length === 1 ? "" : "s")
                                 + " waiting to create in Notion"
-                                + (notionTab.backgroundSyncItems[0] && notionTab.backgroundSyncItems[0].lastError
-                                    ? (" (" + notionTab.backgroundSyncItems[0].lastError + ")")
+                                + (notionTab.firstBackgroundError
+                                    ? (" (" + notionTab.firstBackgroundError + ")")
                                     : "")
                             font.family: Style.font.family
                             font.pixelSize: Style.font.caption * 0.92
@@ -710,7 +725,15 @@ Flickable {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: NotionSyncService.clearFailedSessions()
+                                onClicked: {
+                                    NotionSyncService.clearFailedSessions()
+                                    const remaining = notionTab.backgroundSyncItems
+                                    for (let i = 0; i < remaining.length; i++) {
+                                        if (remaining[i] && remaining[i].manualRetryOnly) {
+                                            NotionSyncService.discardSession(remaining[i].id)
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1039,10 +1062,18 @@ Flickable {
                                 onClicked: {
                                     const wantEnabled = !NotionSyncService.enabled
                                     notionTab.stopSyncPulse()
-                                    tokenField.focus = false
-                                    dbField.focus = false
-                                    notionTab.commitCredentials()
-                                    NotionSyncService.saveConfig({ enabled: wantEnabled })
+                                    notionTab._suppressCredentialCommit = true
+                                    try {
+                                        tokenField.focus = false
+                                        dbField.focus = false
+                                    } finally {
+                                        notionTab._suppressCredentialCommit = false
+                                    }
+                                    NotionSyncService.saveConfig({
+                                        token: tokenField.text,
+                                        databaseInput: dbField.text,
+                                        enabled: wantEnabled
+                                    })
                                     if (NotionSyncService.enabled) NotionSyncService.syncQueue(false)
                                 }
                             }
@@ -1106,8 +1137,9 @@ Flickable {
                                 placeholderText: "ntn_... or secret_..."
                                 font.family: Style.font.family
                                 font.pixelSize: Style.font.bodySmall
+                                font.letterSpacing: (!notionTab.showToken && text.length > 0) ? Math.round(Style.font.bodySmall * 0.25) : 0
                                 maximumLength: 256
-                                onEditingFinished: notionTab.commitCredentials()
+                                onEditingFinished: if (!notionTab._suppressCredentialCommit) notionTab.commitCredentials()
                                 onAccepted: notionTab.commitCredentials()
                             }
 
@@ -1179,7 +1211,7 @@ Flickable {
                             font.family: Style.font.family
                             font.pixelSize: Style.font.bodySmall
                             maximumLength: 1024
-                            onEditingFinished: notionTab.commitCredentials()
+                            onEditingFinished: if (!notionTab._suppressCredentialCommit) notionTab.commitCredentials()
                             onAccepted: notionTab.commitCredentials()
                         }
                     }
@@ -1216,8 +1248,13 @@ Flickable {
                                 cursorShape: parent.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
                                 onClicked: {
                                     if (parent.disabled) return
-                                    tokenField.focus = false
-                                    dbField.focus = false
+                                    notionTab._suppressCredentialCommit = true
+                                    try {
+                                        tokenField.focus = false
+                                        dbField.focus = false
+                                    } finally {
+                                        notionTab._suppressCredentialCommit = false
+                                    }
                                     notionTab.commitCredentials()
                                     NotionSyncService.testConnection()
                                 }
@@ -1253,8 +1290,13 @@ Flickable {
                                 cursorShape: parent.disabled ? Qt.ArrowCursor : Qt.PointingHandCursor
                                 onClicked: {
                                     if (parent.disabled) return
-                                    tokenField.focus = false
-                                    dbField.focus = false
+                                    notionTab._suppressCredentialCommit = true
+                                    try {
+                                        tokenField.focus = false
+                                        dbField.focus = false
+                                    } finally {
+                                        notionTab._suppressCredentialCommit = false
+                                    }
                                     notionTab.commitCredentials()
                                     NotionSyncService.setupColumns()
                                 }
@@ -1347,8 +1389,14 @@ Flickable {
                                         }
                                     }
                                     onEditingFinished: {
+                                        const cur = (NotionSyncService.columnNames && NotionSyncService.columnNames[modelData.key])
+                                            ? NotionSyncService.columnNames[modelData.key]
+                                            : modelData.label
+                                        const nextVal = text.trim() || modelData.label
+                                        if (text !== nextVal) text = nextVal
+                                        if (nextVal === cur) return
                                         const updated = Object.assign({}, NotionSyncService.columnNames)
-                                        updated[modelData.key] = text.trim() || modelData.label
+                                        updated[modelData.key] = nextVal
                                         NotionSyncService.saveConfig({ columnNames: updated })
                                     }
                                 }

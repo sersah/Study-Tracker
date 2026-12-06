@@ -51,14 +51,14 @@ Item {
                 ? (panel.paletteTargetY + tagMenuOverlay.getPaletteHeight() + Style.space(12))
                 : 0
         )
-        Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+        Behavior on height { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
         radius: Style.space(10)
         color: Commons.Color.popups.background
         border.width: 1
         border.color: Qt.rgba(panel.fg.r, panel.fg.g, panel.fg.b, 0.18)
         visible: opacity > 0
         opacity: panel.tagMenuOpen ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: 120 } }
+        Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
 
         // Do not propagate clicks inside menu to backdrop
         MouseArea { anchors.fill: parent }

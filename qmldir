@@ -1,4 +1,5 @@
 singleton NotionSyncService 1.0 NotionSyncService.qml
+singleton StudyTrackerStore 1.0 StudyTrackerStore.qml
 BoundedTextField 1.0 BoundedTextField.qml
 ColorPicker 1.0 ColorPicker.qml
 NotionTab 1.0 NotionTab.qml

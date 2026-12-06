@@ -105,6 +105,7 @@ TextField {
     }
 
     function paste() {
+        field.forceActiveFocus()
         field.requestBoundedPaste(false)
     }
 

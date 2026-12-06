@@ -49,7 +49,7 @@ Flickable {
             id: consistencyCard
             Layout.fillWidth: true
             Layout.preferredHeight: consistencyCol.implicitHeight + Style.space(22)
-            Behavior on Layout.preferredHeight { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+            Behavior on Layout.preferredHeight { NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic } }
             radius: Style.space(12)
             color: statsTab.surface
             border.width: 1

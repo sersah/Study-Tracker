@@ -34,7 +34,7 @@ Rectangle {
                 border.width: sel ? 1 : 0
                 border.color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.55)
 
-                Behavior on color { ColorAnimation { duration: 120 } }
+                Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
                 Text {
                     anchors.centerIn: parent
