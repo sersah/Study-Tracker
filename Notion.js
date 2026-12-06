@@ -986,6 +986,71 @@ function normalizeQueue(queue) {
     return pruneSyncedUnannotated(out, MAX_SYNCED_UNANNOTATED, MAX_LOCAL_ANNOTATED);
 }
 
+function legacyEntryFingerprint(it) {
+    if (!it || !it.startIso || !it.endIso) return "";
+    return String(it.databaseId || "") + "|" + String(it.tag || "") + "|"
+        + String(it.durationSeconds || 0) + "|" + String(it.startIso) + "|" + String(it.endIso);
+}
+
+// Merges legacy data.json notionQueue items into an existing dedicated queue without
+// losing outstanding entries when notion-queue.json already exists.
+function mergeLegacyQueue(existingQueue, legacyQueue) {
+    var base = Array.isArray(existingQueue) ? existingQueue.slice() : [];
+    var rawLegacy = Array.isArray(legacyQueue) ? legacyQueue : [];
+    var seenIds = Object.create(null);
+    var seenClientIds = Object.create(null);
+    var seenPageIds = Object.create(null);
+    var seenFingerprints = Object.create(null);
+
+    for (var i = 0; i < base.length; i++) {
+        var cur = base[i];
+        if (!cur || typeof cur !== "object") continue;
+        if (cur.id) seenIds[String(cur.id)] = true;
+        var curCid = normalizeClientSessionId(cur.clientSessionId);
+        if (curCid) seenClientIds[curCid] = true;
+        var curPid = extractDatabaseId(cur.pageId);
+        if (curPid) seenPageIds[curPid] = true;
+        var curFp = legacyEntryFingerprint(cur);
+        if (curFp) seenFingerprints[curFp] = true;
+    }
+
+    var importedCount = 0;
+    var duplicateCount = 0;
+    var totalLegacy = 0;
+    for (var j = 0; j < rawLegacy.length; j++) {
+        var raw = rawLegacy[j];
+        if (!raw || typeof raw !== "object") continue;
+        var rawCid = normalizeClientSessionId(raw.clientSessionId);
+        var norm = normalizeQueueItem(raw);
+        if (!norm) continue;
+        totalLegacy += 1;
+        var fp = legacyEntryFingerprint(norm);
+        var isDup = Boolean(
+            (norm.id && seenIds[norm.id])
+            || (rawCid && seenClientIds[rawCid])
+            || (norm.pageId && seenPageIds[norm.pageId])
+            || (fp && seenFingerprints[fp])
+        );
+        if (isDup) {
+            duplicateCount += 1;
+            continue;
+        }
+        base.push(norm);
+        if (norm.id) seenIds[norm.id] = true;
+        if (norm.clientSessionId) seenClientIds[norm.clientSessionId] = true;
+        if (norm.pageId) seenPageIds[norm.pageId] = true;
+        if (fp) seenFingerprints[fp] = true;
+        importedCount += 1;
+    }
+
+    return {
+        queue: importedCount > 0 ? pruneSyncedUnannotated(base, MAX_SYNCED_UNANNOTATED, MAX_LOCAL_ANNOTATED) : base,
+        importedCount: importedCount,
+        duplicateCount: duplicateCount,
+        totalLegacy: totalLegacy
+    };
+}
+
 // Write-ahead transition before POST /pages leaves: guarantees crash or ambiguous failure triggers reconciliation
 function markCreateAttemptStarted(queue, id, databaseId) {
     var list = Array.isArray(queue) ? queue : [];

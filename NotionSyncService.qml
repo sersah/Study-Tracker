@@ -911,8 +911,40 @@ Singleton {
         }
     }
 
+    function _runLegacyMigration(legacyQueue, onDone) {
+        if (!service._storageSecured || !service.queueReady) {
+            Qt.callLater(function() {
+                if (typeof onDone === "function") {
+                    try { onDone(false) } catch (e) {}
+                }
+            })
+            return
+        }
+        const merged = Notion.mergeLegacyQueue(service.queue, legacyQueue)
+        if (merged.totalLegacy === 0) {
+            Qt.callLater(function() {
+                if (typeof onDone === "function") {
+                    try { onDone(true) } catch (e) {}
+                }
+            })
+            return
+        }
+        if (merged.importedCount > 0) {
+            service.queue = merged.queue
+            service._queueFileWasEmpty = false
+        }
+        // Always confirm the dedicated queue (containing all imported or deduplicated
+        // legacy entries) is durably persisted on disk before clearing legacy entries.
+        service._saveQueueToDisk(function(ok) {
+            if (typeof onDone === "function") {
+                try { onDone(Boolean(ok)) } catch (e) {}
+            }
+        })
+    }
+
     // One-time migration from legacy data.json notionQueue into dedicated notion-queue.json.
-    // Invokes onConfirmed(ok) ONLY after notion-queue.json durability is confirmed (or true if nothing to migrate).
+    // Imports/deduplicates against any existing dedicated queue and invokes onConfirmed(true)
+    // ONLY after the dedicated queue containing those entries is durably saved on disk.
     function migrateLegacyQueue(legacyQueue, onConfirmed) {
         if (!Array.isArray(legacyQueue) || legacyQueue.length === 0) {
             if (typeof onConfirmed === "function") {
@@ -922,8 +954,9 @@ Singleton {
             }
             return
         }
-        if (!service.queueReady) {
-            if (!service._legacyQueueToMigrate) service._legacyQueueToMigrate = legacyQueue
+        if (!service._storageSecured || !service.queueReady) {
+            const existing = Array.isArray(service._legacyQueueToMigrate) ? service._legacyQueueToMigrate : []
+            service._legacyQueueToMigrate = existing.concat(legacyQueue)
             if (typeof onConfirmed === "function") {
                 const nextCbs = (service._legacyMigrationCallbacks || []).slice()
                 nextCbs.push(onConfirmed)
@@ -931,49 +964,19 @@ Singleton {
             }
             return
         }
-        if (service._queueFileWasEmpty && (!service.queue || service.queue.length === 0)) {
-            const migrated = Notion.normalizeQueue(legacyQueue)
-            if (migrated.length === 0) {
-                if (typeof onConfirmed === "function") {
-                    Qt.callLater(function() {
-                        try { onConfirmed(true) } catch (e) {}
-                    })
-                }
-                return
-            }
-            service.queue = migrated
-            service._queueFileWasEmpty = false
-            service._saveQueueToDisk(function(ok) {
-                if (typeof onConfirmed === "function") {
-                    try { onConfirmed(Boolean(ok)) } catch (e) {}
-                }
-            })
-            return
-        }
-        if (typeof onConfirmed === "function") {
-            Qt.callLater(function() {
-                try { onConfirmed(true) } catch (e) {}
-            })
-        }
+        service._runLegacyMigration(legacyQueue, onConfirmed)
     }
 
     function _applyPendingLegacyMigration() {
         const legacy = service._legacyQueueToMigrate
         service._legacyQueueToMigrate = null
-        if (legacy && service._queueFileWasEmpty && (!service.queue || service.queue.length === 0)) {
-            const migrated = Notion.normalizeQueue(legacy)
-            if (migrated.length === 0) {
-                service._fireLegacyMigrationCallbacks(true)
-                return
-            }
-            service.queue = migrated
-            service._queueFileWasEmpty = false
-            service._saveQueueToDisk(function(ok) {
-                service._fireLegacyMigrationCallbacks(Boolean(ok))
-            })
-        } else {
+        if (!Array.isArray(legacy) || legacy.length === 0) {
             service._fireLegacyMigrationCallbacks(true)
+            return
         }
+        service._runLegacyMigration(legacy, function(ok) {
+            service._fireLegacyMigrationCallbacks(Boolean(ok))
+        })
     }
 
     function _onStorageReady() {

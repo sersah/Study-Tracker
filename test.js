@@ -1982,6 +1982,66 @@ function createSharedHarness(initialState, options) {
         assert.strictEqual(hRepl.requests[2].method, "PATCH");
         assert.strictEqual(hRepl.requests[2].path, `/blocks/${parentPageId}/children`);
     }
+
+    // 8J: Legacy queue migration merges & deduplicates into an ALREADY-EXISTING dedicated queue
+    {
+        const existingItem = Notion.createQueueItem(25 * 60, todayMidday, "Math", "pomodoro", authDb, "11111111-2222-4333-8444-555555555555");
+        const existingSynced = Object.assign(
+            Notion.createQueueItem(30 * 60, todayMidday, "Physics", "pomodoro", authDb, "22222222-3333-4444-8555-666666666666"),
+            { pageId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", createState: "synced", syncStatus: "synced" }
+        );
+        const legacyOutstanding = {
+            id: "legacy_missing_1",
+            databaseId: authDb,
+            tag: "Coding",
+            mode: "tracker",
+            durationSeconds: 1800,
+            startIso: "2026-10-14T10:00:00+02:00",
+            endIso: "2026-10-14T10:30:00+02:00",
+            syncStatus: "pending_create",
+            annotated: false
+        };
+        const legacyDupByCid = Object.assign({}, existingItem, { id: "legacy_different_id" });
+        const legacyDupByPage = {
+            id: "legacy_page_dup",
+            databaseId: authDb,
+            tag: "Physics",
+            durationSeconds: 1800,
+            pageId: existingSynced.pageId,
+            syncStatus: "synced"
+        };
+        const legacyDupByFingerprint = {
+            id: "legacy_fp_dup",
+            databaseId: authDb,
+            tag: "Coding",
+            mode: "tracker",
+            durationSeconds: 1800,
+            startIso: "2026-10-14T10:00:00+02:00",
+            endIso: "2026-10-14T10:30:00+02:00",
+            syncStatus: "pending_create"
+        };
+
+        const merged = Notion.mergeLegacyQueue(
+            [existingItem, existingSynced],
+            [legacyOutstanding, legacyDupByCid, legacyDupByPage, legacyDupByFingerprint]
+        );
+        assert.strictEqual(merged.totalLegacy, 4);
+        assert.strictEqual(merged.importedCount, 1, "imports outstanding legacy entry even when dedicated queue already exists");
+        assert.strictEqual(merged.duplicateCount, 3, "deduplicates by clientSessionId, pageId, and content fingerprint");
+        assert.strictEqual(merged.queue.length, 3);
+        assert.ok(merged.queue.some((it) => it.id === "legacy_missing_1"), "outstanding legacy item preserved in merged queue");
+
+        // Second pass against already-merged queue confirms 0 new imports and 100% deduplication
+        const mergedAgain = Notion.mergeLegacyQueue(merged.queue, [legacyOutstanding, legacyDupByCid]);
+        assert.strictEqual(mergedAgain.importedCount, 0);
+        assert.strictEqual(mergedAgain.duplicateCount, 2);
+        assert.strictEqual(mergedAgain.queue.length, 3);
+
+        // Verify NotionSyncService.qml always merges and persists via _saveQueueToDisk before confirming legacy deletion
+        assert.ok(serviceQml.includes("Notion.mergeLegacyQueue(service.queue, legacyQueue)"), "NotionSyncService merges legacy entries against existing queue");
+        assert.ok(serviceQml.includes("service._runLegacyMigration("), "NotionSyncService uses shared durable _runLegacyMigration path");
+        assert.ok(!/if \(service\._queueFileWasEmpty && \(!service\.queue/.test(serviceQml), "Legacy migration no longer skips non-empty dedicated queues");
+    }
 }
 
 // =========================================================================
